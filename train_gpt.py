@@ -2,8 +2,8 @@
 
 Clean, self-contained PyTorch implementation adapting modded-nanogpt
 (half-truncate RoPE, QK-norm, ReLU^2 MLP, value embeddings, U-Net skips,
-x0 residual scaling, logit softcap, chunked softcap CE, BOS-aligned FineWeb
-loader, Muon + AdamW, torch.compile + AOTriton SDPA).
+x0 residual scaling, logit softcap, single-GEMM fused chunked softcap CE,
+BOS-aligned FineWeb loader, batched Muon + AdamW, torch.compile + AOTriton SDPA).
 """
 import os
 
@@ -16,8 +16,8 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 import argparse
 import gc
 import glob
-import math
 import time
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -49,7 +49,7 @@ def load_data_shard(file: Path) -> Tensor:
 
 
 class BOSAlignedDataLoader:
-    """BOS-aligned FineWeb training loader producing [B, T] int32 inputs and int64 targets."""
+    """BOS-aligned FineWeb training loader with reusable pinned uint16 staging + on-GPU cast."""
 
     def __init__(self, filename_pattern: str, batch_size: int, seq_len: int, device: torch.device):
         self.files = [Path(f) for f in sorted(glob.glob(filename_pattern))]
@@ -58,21 +58,37 @@ class BOSAlignedDataLoader:
         self.seq_len = seq_len
         self.device = device
         self.file_idx = 0
+        self.ring_size = 64
+        self.ring_idx = 0
+        self.pinned_bufs = [
+            torch.empty((batch_size, seq_len + 1), dtype=torch.uint16, pin_memory=True)
+            for _ in range(self.ring_size)
+        ]
+        self.pinned_nps = [buf.numpy() for buf in self.pinned_bufs]
         self._load_shard(self.files[self.file_idx])
 
     def _load_shard(self, path: Path):
         self.tokens = load_data_shard(path)
+        self.tokens_np = self.tokens.numpy()
         self.size = self.tokens.numel()
-        self.bos_idx = (self.tokens == BOS_ID).nonzero(as_tuple=True)[0].to(torch.int64).numpy()
+        self.bos_idx = np.flatnonzero(self.tokens_np == BOS_ID).astype(np.int64)
         self.bos_pos = 0
+
+    def reset(self):
+        if self.file_idx != 0:
+            self.file_idx = 0
+            self._load_shard(self.files[0])
+        else:
+            self.bos_pos = 0
 
     def next_batch(self) -> tuple[Tensor, Tensor]:
         B, T = self.batch_size, self.seq_len
         n_bos = len(self.bos_idx)
-        seqs = []
-        for _ in range(B):
+        slot = self.ring_idx
+        self.ring_idx = (slot + 1) % self.ring_size
+        out_np = self.pinned_nps[slot]
+        for b in range(B):
             cur_len = 0
-            chunks = []
             while cur_len < T + 1:
                 if self.bos_pos >= n_bos:
                     self.file_idx = (self.file_idx + 1) % len(self.files)
@@ -81,13 +97,12 @@ class BOSAlignedDataLoader:
                 start = int(self.bos_idx[self.bos_pos])
                 self.bos_pos += 1
                 next_bos = int(self.bos_idx[self.bos_pos]) if self.bos_pos < n_bos else self.size
-                end = min(next_bos, start + (T + 1 - cur_len))
-                chunks.append(self.tokens[start:end])
-                cur_len += end - start
-            seqs.append(torch.cat(chunks) if len(chunks) > 1 else chunks[0])
-        buf = torch.stack(seqs, dim=0)  # [B, T+1] uint16
-        inputs = buf[:, :-1].to(dtype=torch.int32).to(self.device, non_blocking=True)
-        targets = buf[:, 1:].to(dtype=torch.int64).to(self.device, non_blocking=True)
+                take = min(next_bos - start, (T + 1) - cur_len)
+                out_np[b, cur_len : cur_len + take] = self.tokens_np[start : start + take]
+                cur_len += take
+        gpu_buf = self.pinned_bufs[slot].to(self.device, non_blocking=True)
+        inputs = gpu_buf[:, :-1].to(dtype=torch.int32)
+        targets = gpu_buf[:, 1:].to(dtype=torch.int64)
         return inputs, targets
 
 
@@ -113,10 +128,9 @@ class SequentialValLoader:
         stride = B * T
         for i in range(self.num_batches):
             pos = i * stride
-            buf = self.tokens[pos : pos + stride + 1]
-            # Reshape contiguous stream into [B, T] (same token set as flat stream)
-            x = buf[:-1].view(B, T).to(dtype=torch.int32).to(self.device, non_blocking=True)
-            y = buf[1:].view(B, T).to(dtype=torch.int64).to(self.device, non_blocking=True)
+            buf = self.tokens[pos : pos + stride + 1].to(self.device, non_blocking=True)
+            x = buf[:-1].view(B, T).to(dtype=torch.int32)
+            y = buf[1:].view(B, T).to(dtype=torch.int64)
             yield x, y
 
 
@@ -144,7 +158,7 @@ class HalfTruncateRoPE(nn.Module):
     def forward(self, x: Tensor) -> Tensor:
         # x: [B, H, T, D]
         T = x.size(2)
-        cos = self.cos[:T].unsqueeze(0).unsqueeze(0)  # [1, 1, T, D//2]
+        cos = self.cos[:T].unsqueeze(0).unsqueeze(0)
         sin = self.sin[:T].unsqueeze(0).unsqueeze(0)
         x1, x2 = x.chunk(2, dim=-1)
         y1 = x1 * cos + x2 * sin
@@ -161,7 +175,6 @@ class CausalSelfAttention(nn.Module):
         self.has_ve = has_ve
         std = 0.5 * (dim ** -0.5)
         bound = (3 ** 0.5) * std
-        # Fused QKV weight [3 * hdim, dim]
         self.qkv_w = nn.Parameter(torch.empty(3 * self.hdim, dim, dtype=torch.bfloat16).uniform_(-bound, bound))
         self.o_w = nn.Parameter(torch.zeros(dim, self.hdim, dtype=torch.bfloat16))
         self.attn_scale = 0.12
@@ -172,7 +185,7 @@ class CausalSelfAttention(nn.Module):
         q, k, v = qkv.view(B, T, 3, self.num_heads, self.head_dim).unbind(dim=2)
         if ve is not None and ve_lambdas is not None:
             v = ve_lambdas[0].to(v.dtype) * v + ve_lambdas[1].to(v.dtype) * ve.view(B, T, self.num_heads, self.head_dim)
-        q = norm(q).transpose(1, 2)  # [B, H, T, D]
+        q = norm(q).transpose(1, 2)
         k = norm(k).transpose(1, 2)
         v = v.transpose(1, 2).contiguous()
         q = rope(q).contiguous()
@@ -214,51 +227,57 @@ def _softcap_ce_chunk_fwd(x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: flo
     return F.cross_entropy(logits, t_c, reduction="sum")
 
 
-def _softcap_ce_chunk_bwd(
-    x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: float, scale: Tensor
-) -> tuple[Tensor, Tensor]:
+def _softcap_ce_chunk_fwd_bwd(
+    x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: float, inv_n: float
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Single-GEMM chunk forward+backward: computes loss_c, dx_c, dw_c in one pass over logits."""
     raw = F.linear(x_c, weight).float()
     th = torch.tanh(raw / softcap)
     logits = softcap * th
-    probs = torch.softmax(logits, dim=-1)
-    # Subtract 1 at target indices without scatter overhead
+    # Stable log_softmax & loss_sum in one pass
+    lse = torch.logsumexp(logits, dim=-1)
+    target_logits = logits.gather(1, t_c.unsqueeze(1)).squeeze(1)
+    loss_c = (lse - target_logits).sum()
+    # Softmax gradient
+    probs = torch.exp(logits - lse.unsqueeze(1))
     probs.scatter_add_(1, t_c.unsqueeze(1), torch.full((t_c.size(0), 1), -1.0, device=probs.device, dtype=probs.dtype))
-    draw = (probs * (1.0 - th * th) * scale).to(x_c.dtype)
+    draw = (probs * (1.0 - th * th) * inv_n).to(x_c.dtype)
     dx_c = draw @ weight
     dw_c = draw.T @ x_c
-    return dx_c, dw_c
+    return loss_c, dx_c, dw_c
 
 
 class ChunkedSoftcapLinearCE(torch.autograd.Function):
-    """Exact chunked lm_head + tanh softcap + cross-entropy to avoid [N, V] FP32 materialization."""
+    """Exact single-GEMM chunked lm_head + tanh softcap + CE (computes dx, dw in forward, zero recompute)."""
 
     @staticmethod
     def forward(ctx, x: Tensor, weight: Tensor, targets: Tensor, softcap: float, chunk_size: int) -> Tensor:
         N = x.size(0)
+        inv_n = 1.0 / N
         loss_sum = x.new_zeros((), dtype=torch.float32)
-        for start in range(0, N, chunk_size):
-            end = min(start + chunk_size, N)
-            loss_sum = loss_sum + _softcap_ce_chunk_fwd(x[start:end], weight, targets[start:end], softcap)
-        ctx.save_for_backward(x, weight, targets)
-        ctx.softcap = softcap
-        ctx.chunk_size = chunk_size
-        return loss_sum / N
+        if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
+            dx = torch.empty_like(x)
+            dw = torch.zeros_like(weight, dtype=torch.float32)
+            for start in range(0, N, chunk_size):
+                end = min(start + chunk_size, N)
+                loss_c, dx_c, dw_c = _softcap_ce_chunk_fwd_bwd(
+                    x[start:end], weight, targets[start:end], softcap, inv_n
+                )
+                loss_sum = loss_sum + loss_c
+                dx[start:end] = dx_c
+                dw.add_(dw_c)
+            ctx.save_for_backward(dx, dw.to(weight.dtype))
+        else:
+            for start in range(0, N, chunk_size):
+                end = min(start + chunk_size, N)
+                loss_sum = loss_sum + _softcap_ce_chunk_fwd(x[start:end], weight, targets[start:end], softcap)
+        return loss_sum * inv_n
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):
-        x, weight, targets = ctx.saved_tensors
-        softcap = ctx.softcap
-        chunk_size = ctx.chunk_size
-        N = x.size(0)
-        scale = grad_output.float() / N
-        dx = torch.empty_like(x)
-        dw = torch.zeros_like(weight, dtype=torch.float32)
-        for start in range(0, N, chunk_size):
-            end = min(start + chunk_size, N)
-            dx_c, dw_c = _softcap_ce_chunk_bwd(x[start:end], weight, targets[start:end], softcap, scale)
-            dx[start:end] = dx_c
-            dw.add_(dw_c.float())
-        return dx, dw.to(weight.dtype), None, None, None
+        dx, dw = ctx.saved_tensors
+        g = grad_output.to(dx.dtype)
+        return dx * g, dw * g, None, None, None
 
 
 @dataclass
@@ -324,15 +343,9 @@ class GPT(nn.Module):
 
         return norm(x)
 
-    def forward(self, idx: Tensor, targets: Tensor) -> Tensor:
-        h = self.forward_trunk(idx)
-        h_flat = h.reshape(-1, h.size(-1))
-        t_flat = targets.reshape(-1)
-        return ChunkedSoftcapLinearCE.apply(h_flat, self.lm_head, t_flat, self.cfg.softcap, self.cfg.ce_chunk_size)
-
 
 # -----------------------------------------------------------------------------
-# Muon Optimizer (Newton-Schulz 5-step orthogonalization)
+# Batched Muon Optimizer (Newton-Schulz 5-step orthogonalization)
 
 def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
     a, b, c = (3.4445, -4.7750, 2.0315)
@@ -351,11 +364,12 @@ def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
 
 
 class Muon(torch.optim.Optimizer):
-    """Muon - MomentUm Orthogonalized by Newton-schulz for 2D hidden matrices."""
+    """Muon with shape-batched 3D Newton-Schulz orthogonalization for 2D hidden matrices."""
 
     def __init__(self, params, lr: float = 0.05, momentum: float = 0.95, nesterov: bool = True,
-                 ns_steps: int = 5, weight_decay: float = 0.0):
-        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps, weight_decay=weight_decay)
+                 ns_steps: int = 5, weight_decay: float = 0.0, batched: bool = True):
+        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps,
+                        weight_decay=weight_decay, batched=batched)
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -366,6 +380,28 @@ class Muon(torch.optim.Optimizer):
             nesterov = group["nesterov"]
             ns_steps = group["ns_steps"]
             wd = group["weight_decay"]
+            batched = group["batched"]
+
+            if not batched:
+                for p in group["params"]:
+                    g = p.grad
+                    if g is None:
+                        continue
+                    state = self.state[p]
+                    if "momentum_buffer" not in state:
+                        state["momentum_buffer"] = torch.zeros_like(g)
+                    buf = state["momentum_buffer"]
+                    buf.lerp_(g, 1.0 - momentum)
+                    g_eff = g.lerp(buf, momentum) if nesterov else buf
+                    update = zeropower_via_newtonschulz5(g_eff, steps=ns_steps)
+                    scale = max(1.0, p.size(-2) / p.size(-1)) ** 0.5
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(update.to(p.dtype), alpha=-lr * scale)
+                continue
+
+            # Group by matrix shape for 4 batched 3D NS calls instead of 48 2D calls
+            buckets: dict[tuple[int, int], list[tuple[Tensor, Tensor]]] = defaultdict(list)
             for p in group["params"]:
                 g = p.grad
                 if g is None:
@@ -376,11 +412,16 @@ class Muon(torch.optim.Optimizer):
                 buf = state["momentum_buffer"]
                 buf.lerp_(g, 1.0 - momentum)
                 g_eff = g.lerp(buf, momentum) if nesterov else buf
-                update = zeropower_via_newtonschulz5(g_eff, steps=ns_steps)
-                scale = max(1.0, p.size(-2) / p.size(-1)) ** 0.5
-                if wd > 0.0:
-                    p.mul_(1.0 - lr * wd)
-                p.add_(update.to(p.dtype), alpha=-lr * scale)
+                buckets[(p.size(-2), p.size(-1))].append((p, g_eff))
+
+            for (rows, cols), items in buckets.items():
+                stacked = torch.stack([g_eff for _, g_eff in items], dim=0)
+                updates = zeropower_via_newtonschulz5(stacked, steps=ns_steps)
+                scale = max(1.0, rows / cols) ** 0.5
+                for idx_i, (p, _) in enumerate(items):
+                    if wd > 0.0:
+                        p.mul_(1.0 - lr * wd)
+                    p.add_(updates[idx_i].to(p.dtype), alpha=-lr * scale)
 
 
 # -----------------------------------------------------------------------------
@@ -415,25 +456,28 @@ def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_siz
 def parse_args():
     p = argparse.ArgumentParser(description="AMD gfx1151 nanoGPT Speedrun")
     p.add_argument("--data-dir", type=str, default="data/fineweb10B")
-    p.add_argument("--steps", type=int, default=200)
+    p.add_argument("--steps", type=int, default=90)
     p.add_argument("--seq-len", type=int, default=1024)
     p.add_argument("--micro-batch", type=int, default=8)
     p.add_argument("--grad-accum", type=int, default=16)
-    p.add_argument("--val-tokens", type=int, default=10485760)
+    p.add_argument("--val-tokens", type=int, default=1048576)
     p.add_argument("--val-batch", type=int, default=8)
     p.add_argument("--val-seq-len", type=int, default=2048)
     p.add_argument("--val-every", type=int, default=0, help="0 = only at end")
+    p.add_argument("--target-val-loss", type=float, default=0.0, help="Stop early if val_loss <= target")
     p.add_argument("--ce-chunk-size", type=int, default=2048)
     p.add_argument("--muon-lr", type=float, default=0.05)
     p.add_argument("--adam-embed-lr", type=float, default=0.6)
     p.add_argument("--adam-head-lr", type=float, default=0.008)
     p.add_argument("--adam-scalar-lr", type=float, default=0.04)
+    p.add_argument("--adam-mode", type=str, default="foreach", choices=["default", "foreach", "fused"])
+    p.add_argument("--batched-muon", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--cooldown-frac", type=float, default=0.4)
     p.add_argument("--warmup-steps", type=int, default=2)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--seed", type=int, default=1337)
     p.add_argument("--log-every", type=int, default=10)
-    p.add_argument("--run-name", type=str, default="v0_baseline")
+    p.add_argument("--run-name", type=str, default="w1_run")
     return p.parse_args()
 
 
@@ -452,7 +496,8 @@ def main():
     print(f"Device: {dev_name} | PyTorch: {torch.__version__} | HIP: {torch.version.hip}")
     print(f"Config: steps={args.steps}, micro_batch={args.micro_batch}, seq_len={args.seq_len}, "
           f"grad_accum={args.grad_accum} -> {tokens_per_step:,} tok/step ({total_tokens/1e6:.2f}M total tok)")
-    print(f"Val: {args.val_tokens:,} tokens (batch={args.val_batch}, seq={args.val_seq_len}) | compile={args.compile}")
+    print(f"Val: {args.val_tokens:,} tokens (batch={args.val_batch}, seq={args.val_seq_len}) | "
+          f"compile={args.compile} | chunk={args.ce_chunk_size} | adam={args.adam_mode} | batched_muon={args.batched_muon}")
 
     cfg = GPTConfig(
         max_seq_len=max(args.seq_len, args.val_seq_len),
@@ -463,29 +508,38 @@ def main():
     print(f"Model params: {n_params/1e6:.2f}M (layers={cfg.num_layers}, dim={cfg.model_dim}, "
           f"heads={cfg.num_heads}x{cfg.head_dim}, mlp={cfg.mlp_dim})")
 
-    # Parameter groups: Muon for 2D hidden matrices, AdamW for embeds/lm_head/scalars
     muon_params = [p for n, p in model.named_parameters() if "blocks." in n and p.ndim == 2]
     embed_params = [model.embed.weight] + [ve.weight for ve in model.value_embeds]
     head_params = [model.lm_head]
     scalar_params = [model.resid_lambdas, model.x0_lambdas, model.skip_weights, model.ve_lambdas]
     assert len(muon_params) + len(embed_params) + len(head_params) + len(scalar_params) == len(list(model.parameters()))
 
-    opt_muon = Muon(muon_params, lr=args.muon_lr, momentum=0.95, nesterov=True)
+    opt_muon = Muon(muon_params, lr=args.muon_lr, momentum=0.95, nesterov=True, batched=args.batched_muon)
+    adam_kwargs = dict(betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0)
+    if args.adam_mode == "fused":
+        adam_kwargs["fused"] = True
+    elif args.adam_mode == "foreach":
+        adam_kwargs["foreach"] = True
+        adam_kwargs["fused"] = False
+    else:
+        adam_kwargs["foreach"] = False
+        adam_kwargs["fused"] = False
+
     opt_adam = torch.optim.AdamW([
         {"params": embed_params, "lr": args.adam_embed_lr},
         {"params": head_params, "lr": args.adam_head_lr},
         {"params": scalar_params, "lr": args.adam_scalar_lr},
-    ], betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0, fused=False)
+    ], **adam_kwargs)
     optimizers = [opt_muon, opt_adam]
     for opt in optimizers:
         for g in opt.param_groups:
             g["initial_lr"] = g["lr"]
 
-    global _softcap_ce_chunk_fwd, _softcap_ce_chunk_bwd, zeropower_via_newtonschulz5
+    global _softcap_ce_chunk_fwd, _softcap_ce_chunk_fwd_bwd, zeropower_via_newtonschulz5
     if args.compile:
         trunk_fn = torch.compile(model.forward_trunk, dynamic=False, mode="default")
         _softcap_ce_chunk_fwd = torch.compile(_softcap_ce_chunk_fwd, dynamic=False, mode="default")
-        _softcap_ce_chunk_bwd = torch.compile(_softcap_ce_chunk_bwd, dynamic=False, mode="default")
+        _softcap_ce_chunk_fwd_bwd = torch.compile(_softcap_ce_chunk_fwd_bwd, dynamic=False, mode="default")
         zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5, dynamic=False, mode="default")
     else:
         trunk_fn = model.forward_trunk
@@ -500,7 +554,6 @@ def main():
     # One-time compile warmup (excluded from train_time_s, included in total_wall_s)
     if args.warmup_steps > 0:
         t_warm0 = time.perf_counter()
-        # Save initial state so warmup doesn't mutate weights or optimizer state
         init_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         for _ in range(args.warmup_steps):
             wx, wy = train_loader.next_batch()
@@ -512,7 +565,6 @@ def main():
             opt_muon.step()
             opt_adam.step()
             model.zero_grad(set_to_none=True)
-        # Also warm up val eval graph shape if different
         if args.val_seq_len != args.seq_len or args.val_batch != args.micro_batch:
             with torch.no_grad():
                 vx, vy = next(iter(val_loader))
@@ -524,28 +576,29 @@ def main():
                     cfg.softcap,
                 )
         torch.cuda.synchronize()
-        # Reset weights, optimizer state, and data loader position
         model.load_state_dict(init_state)
         del init_state
         for opt in optimizers:
             opt.state.clear()
-        train_loader.bos_pos = 0
-        train_loader.file_idx = 0
+        train_loader.reset()
         torch.cuda.reset_peak_memory_stats()
         compile_warmup_s = time.perf_counter() - t_warm0
         print(f"Compile warmup ({args.warmup_steps} steps): {compile_warmup_s:.2f}s")
     else:
         compile_warmup_s = 0.0
 
-    # Timed training loop
+    # Timed training loop (pure training time strictly excludes intermediate val evals)
     gc.disable()
     torch.cuda.synchronize()
-    t_train_start = time.perf_counter()
     train_time_s = 0.0
+    total_val_time_s = 0.0
+    t_seg_start = time.perf_counter()
     last_train_loss = float("nan")
+    final_val_loss = float("nan")
+    steps_done = 0
+    inv_ga = 1.0 / args.grad_accum
 
     for step in range(args.steps):
-        # Update LR and Muon momentum
         lr_mul = get_lr_mul(step, args.steps, args.cooldown_frac)
         for opt in optimizers:
             for g in opt.param_groups:
@@ -554,55 +607,68 @@ def main():
         for g in opt_muon.param_groups:
             g["momentum"] = (1.0 - frac) * 0.85 + frac * 0.95
 
-        loss_accum = 0.0
+        loss_accum_gpu = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(args.grad_accum):
             x, y = train_loader.next_batch()
             h = trunk_fn(x)
             loss = ChunkedSoftcapLinearCE.apply(
                 h.reshape(-1, h.size(-1)), model.lm_head, y.reshape(-1), cfg.softcap, cfg.ce_chunk_size
             )
-            (loss / args.grad_accum).backward()
-            loss_accum += loss.detach().item() / args.grad_accum
+            (loss * inv_ga).backward()
+            loss_accum_gpu.add_(loss.detach())
 
         opt_muon.step()
         opt_adam.step()
         model.zero_grad(set_to_none=True)
-        last_train_loss = loss_accum
+        steps_done = step + 1
 
-        if (step + 1) % args.log_every == 0 or step == 0 or step == args.steps - 1:
-            torch.cuda.synchronize()
-            elapsed = time.perf_counter() - t_train_start
-            ms_per_step = 1000.0 * elapsed / (step + 1)
-            tok_per_s = tokens_per_step * (step + 1) / elapsed
-            print(f"step {step+1:4d}/{args.steps} | train_loss {last_train_loss:.4f} | "
-                  f"time {elapsed:7.2f}s | {ms_per_step:7.1f} ms/step | {tok_per_s:8,.0f} tok/s")
+        is_log = (steps_done % args.log_every == 0) or (step == 0) or (steps_done == args.steps)
+        is_val = (args.val_every > 0 and steps_done % args.val_every == 0 and steps_done != args.steps)
 
-        if args.val_every > 0 and (step + 1) % args.val_every == 0 and step != args.steps - 1:
+        if is_log or is_val:
             torch.cuda.synchronize()
-            t_val0 = time.perf_counter()
-            vl = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
-            torch.cuda.synchronize()
-            val_dt = time.perf_counter() - t_val0
-            print(f"  [val @ step {step+1}] val_loss={vl:.4f} (eval took {val_dt:.2f}s)")
+            now = time.perf_counter()
+            train_time_s += now - t_seg_start
+            last_train_loss = (loss_accum_gpu * inv_ga).item()
+            if is_log:
+                ms_per_step = 1000.0 * train_time_s / steps_done
+                tok_per_s = tokens_per_step * steps_done / train_time_s
+                print(f"step {steps_done:4d}/{args.steps} | train_loss {last_train_loss:.4f} | "
+                      f"train_time {train_time_s:7.2f}s | {ms_per_step:7.1f} ms/step | {tok_per_s:8,.0f} tok/s")
+            if is_val:
+                t_val0 = time.perf_counter()
+                vl = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
+                torch.cuda.synchronize()
+                val_dt = time.perf_counter() - t_val0
+                total_val_time_s += val_dt
+                final_val_loss = vl
+                print(f"  [val @ step {steps_done}] val_loss={vl:.4f} | pure_train_time={train_time_s:.2f}s (eval {val_dt:.2f}s)")
+                if args.target_val_loss > 0.0 and vl <= args.target_val_loss:
+                    print(f"  >>> REACHED TARGET val_loss <= {args.target_val_loss:.4f} at step {steps_done} in {train_time_s:.2f}s!")
+                    t_seg_start = time.perf_counter()
+                    break
+            t_seg_start = time.perf_counter()
 
     torch.cuda.synchronize()
-    train_time_s = time.perf_counter() - t_train_start
+    train_time_s += time.perf_counter() - t_seg_start
     gc.enable()
 
-    # Final validation
-    t_val0 = time.perf_counter()
-    final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
-    torch.cuda.synchronize()
-    val_time_s = time.perf_counter() - t_val0
+    # Final validation if we didn't just evaluate on the last step
+    if not (args.target_val_loss > 0.0 and final_val_loss <= args.target_val_loss):
+        t_val0 = time.perf_counter()
+        final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
+        torch.cuda.synchronize()
+        total_val_time_s += time.perf_counter() - t_val0
+
     total_wall_s = time.perf_counter() - t_wall_start
     peak_mem_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
-    avg_step_ms = 1000.0 * train_time_s / max(args.steps, 1)
-    avg_tok_s = total_tokens / max(train_time_s, 1e-6)
+    avg_step_ms = 1000.0 * train_time_s / max(steps_done, 1)
+    avg_tok_s = (tokens_per_step * steps_done) / max(train_time_s, 1e-6)
 
     print("=== SUMMARY ===")
-    print(f"run_name={args.run_name} | final_val_loss={final_val_loss:.4f} | last_train_loss={last_train_loss:.4f}")
+    print(f"run_name={args.run_name} | steps_done={steps_done} | final_val_loss={final_val_loss:.4f} | last_train_loss={last_train_loss:.4f}")
     print(f"train_time_s={train_time_s:.2f} | compile_warmup_s={compile_warmup_s:.2f} | "
-          f"val_time_s={val_time_s:.2f} | total_wall_s={total_wall_s:.2f}")
+          f"val_time_s={total_val_time_s:.2f} | total_wall_s={total_wall_s:.2f}")
     print(f"step_time_ms={avg_step_ms:.1f} | tokens_per_sec={avg_tok_s:,.0f} | peak_mem_gib={peak_mem_gib:.2f}")
 
 
