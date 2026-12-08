@@ -23,3 +23,16 @@
   - `peak_mem_gib`: **`5.81 GiB`** (out of 31.04 GiB GTT)
 - **Bug caught & fixed**: AOTriton SDPA backward under `torch.compile` threw a stride assertion when `q, k` (contiguous after RoPE) and `v` (non-contiguous transposed `[B,H,T,D]`) had mismatched strides. Fixed by making `q, k, v` contiguous `[B, H, T, D]`.
 - **Projected time to `<= 3.28`**: At `19,688 tok/s`, 500M tokens ≈ **7.05 hours** (350M tokens at ~30k tok/s ≈ **3.2 hours**). Full `10,485,760`-token val pass ≈ `149s` (`2.5 min`).
+
+### `v0_cal` — 90-Step Calibration Baseline (`8e6d133`)
+- **Config**: Identical to `v0_smoke` (`131,072` tok/step), 90 steps (`11.80M` tokens), eval every 15 steps on first `1,048,576` tokens (`val_seq_len=2048`).
+- **Calibration Curve** (pure `train_time_s` excluding intermediate evals):
+  | Step | Tokens | Pure `train_time_s` | `val_loss` |
+  |---:|---:|---:|---:|
+  | 15 | 1.97M | 100.10s | 6.6327 |
+  | 30 | 3.93M | 199.97s | 6.1795 |
+  | 45 | 5.90M | 299.86s | 5.8687 |
+  | 60 | 7.86M | 399.81s | 5.6079 |
+  | 75 | 9.83M | 501.25s | 5.3738 |
+  | 90 | 11.80M | **602.43s** | **5.2261** |
+- **Throughput**: `19,581 tok/s` (`6693.7 ms/step`), `compile_warmup_s = 3.43s` (cached), `peak_mem_gib = 5.81 GiB`.
