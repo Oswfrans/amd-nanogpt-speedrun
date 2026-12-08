@@ -1,0 +1,25 @@
+# AMD nanoGPT Speedrun — Experiment Log (`gfx1151` / Radeon 8060S)
+
+## Hardware & Environment
+- **GPU/APU**: AMD Ryzen AI MAX+ 395 w/ Radeon 8060S (`gfx1151`, RDNA 3.5, 40 CUs, 31.04 GiB GTT unified memory, ~214 GB/s D2D, ~40 TFLOPS BF16 WMMA)
+- **Software**: Python 3.12.15, PyTorch `2.9.1+rocm7.13.0a20260513`, HIP `7.13`, Triton `3.5.1`
+- **Mandatory Env**: `TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 HIP_VISIBLE_DEVICES=0 PYTORCH_HIP_ALLOC_CONF=expandable_segments:True`
+
+## Evaluation Protocol
+- **Dataset**: FineWeb10B GPT-2 tokens (`kjj0/fineweb10B-gpt2`), exact `.bin` shard format.
+- **Validation**: Exact sequential cross-entropy over `fineweb_val_000000.bin` (first `10,485,760` tokens for official/hero evaluation; any fast proxy target will be frozen and documented here).
+- **Timing**: Always log BOTH `train_time_s` (post-warmup training loop, matching upstream `modded-nanogpt`) AND `total_wall_s` (including compile warmup + validation).
+
+## Runs
+
+### `v0_smoke` — Initial Single-GPU `gfx1151` Baseline Smoke Test
+- **Config**: 12 layers, `model_dim=768`, `num_heads=6`, `head_dim=128`, `mlp_dim=3072`, half-truncate RoPE, QK-norm, ReLU², 3 shared value embeddings (layers 0-2, 9-11), U-Net skips, `x0` residual lambdas, `30*tanh(x/30)` softcap, exact `ChunkedSoftcapLinearCE` (`chunk=2048`), Muon (5-step NS) + AdamW, `torch.compile(mode="default")`, AOTriton SDPA.
+- **Batch**: `micro_batch=8, seq_len=1024, grad_accum=16` (`131,072` tok/step, 20 steps = `2.62M` tokens).
+- **Results**:
+  - `train_loss`: `10.8258 -> 6.4160`
+  - `val_loss` (first `1,048,576` tokens of `fineweb_val_000000.bin`): **`6.3508`** (`val_time = 14.90s`)
+  - `step_time_ms`: **`6657.5 ms/step`** | `tokens_per_sec`: **`19,688 tok/s`**
+  - `train_time_s`: `133.15s` | `compile_warmup_s`: `48.25s` | `total_wall_s`: `196.31s`
+  - `peak_mem_gib`: **`5.81 GiB`** (out of 31.04 GiB GTT)
+- **Bug caught & fixed**: AOTriton SDPA backward under `torch.compile` threw a stride assertion when `q, k` (contiguous after RoPE) and `v` (non-contiguous transposed `[B,H,T,D]`) had mismatched strides. Fixed by making `q, k, v` contiguous `[B, H, T, D]`.
+- **Projected time to `<= 3.28`**: At `19,688 tok/s`, 500M tokens ≈ **7.05 hours** (350M tokens at ~30k tok/s ≈ **3.2 hours**). Full `10,485,760`-token val pass ≈ `149s` (`2.5 min`).
