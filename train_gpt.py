@@ -10,6 +10,8 @@ import os
 # Mandatory gfx1151 ROCm env defaults (must be set before importing torch)
 os.environ.setdefault("TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL", "1")
 os.environ.setdefault("HIP_VISIBLE_DEVICES", "0")
+os.environ.setdefault("TORCH_BLAS_PREFER_HIPBLASLT", "0")
+os.environ.setdefault("ROCBLAS_USE_HIPBLASLT", "0")
 os.environ.setdefault("PYTORCH_HIP_ALLOC_CONF", "expandable_segments:True")
 os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 
@@ -25,6 +27,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import triton
+import triton.language as tl
 from torch import Tensor
 
 
@@ -221,30 +225,85 @@ class Block(nn.Module):
         return x
 
 
+@triton.jit
+def _softcap_ce_kernel(
+    raw_ptr,
+    targets_ptr,
+    losses_ptr,
+    stride_row,
+    V,
+    softcap: tl.constexpr,
+    inv_n,
+    COMPUTE_GRAD: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Wave32-tuned Triton fused tanh-softcap + cross-entropy (in-place BF16 grad)."""
+    row = tl.program_id(0)
+    row_ptr = raw_ptr + row * stride_row
+    target = tl.load(targets_ptr + row)
+    inv_sc = 1.0 / softcap
+
+    # Pass 1: online logsumexp in FP32 without materializing [C, V] FP32 logits
+    m = -float("inf")
+    s = 0.0
+    for col in range(0, V, BLOCK_V):
+        offs = col + tl.arange(0, BLOCK_V)
+        mask = offs < V
+        r = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        th = 2.0 * tl.sigmoid(2.0 * (r * inv_sc)) - 1.0
+        logits = softcap * th
+        logits = tl.where(mask, logits, -float("inf"))
+        m_blk = tl.max(logits, axis=0)
+        m_new = tl.maximum(m, m_blk)
+        s = s * tl.exp(m - m_new) + tl.sum(tl.exp(logits - m_new), axis=0)
+        m = m_new
+    lse = m + tl.log(s)
+
+    r_t = tl.load(row_ptr + target).to(tl.float32)
+    th_t = 2.0 * tl.sigmoid(2.0 * (r_t * inv_sc)) - 1.0
+    tl.store(losses_ptr + row, lse - softcap * th_t)
+
+    # Pass 2: overwrite raw in-place with BF16 d(loss)/d(raw)
+    if COMPUTE_GRAD:
+        for col in range(0, V, BLOCK_V):
+            offs = col + tl.arange(0, BLOCK_V)
+            mask = offs < V
+            r = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+            th = 2.0 * tl.sigmoid(2.0 * (r * inv_sc)) - 1.0
+            logits = softcap * th
+            prob = tl.exp(logits - lse)
+            prob = tl.where(offs == target, prob - 1.0, prob)
+            draw = prob * (1.0 - th * th) * inv_n
+            tl.store(row_ptr + offs, draw.to(tl.bfloat16), mask=mask)
+
+
 def _softcap_ce_chunk_fwd(x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: float) -> Tensor:
-    raw = F.linear(x_c, weight).float()
-    logits = softcap * torch.tanh(raw / softcap)
-    return F.cross_entropy(logits, t_c, reduction="sum")
+    raw = F.linear(x_c, weight)
+    C, V = raw.shape
+    losses = torch.empty((C,), device=raw.device, dtype=torch.float32)
+    _softcap_ce_kernel[(C,)](
+        raw, t_c, losses, raw.stride(0), V,
+        softcap=softcap, inv_n=1.0, COMPUTE_GRAD=False,
+        BLOCK_V=4096, num_warps=8, num_stages=1,
+    )
+    return losses.sum()
 
 
 def _softcap_ce_chunk_fwd_bwd(
     x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: float, inv_n: float
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Single-GEMM chunk forward+backward: computes loss_c, dx_c, dw_c in one pass over logits."""
-    raw = F.linear(x_c, weight).float()
-    th = torch.tanh(raw / softcap)
-    logits = softcap * th
-    # Stable log_softmax & loss_sum in one pass
-    lse = torch.logsumexp(logits, dim=-1)
-    target_logits = logits.gather(1, t_c.unsqueeze(1)).squeeze(1)
-    loss_c = (lse - target_logits).sum()
-    # Softmax gradient
-    probs = torch.exp(logits - lse.unsqueeze(1))
-    probs.scatter_add_(1, t_c.unsqueeze(1), torch.full((t_c.size(0), 1), -1.0, device=probs.device, dtype=probs.dtype))
-    draw = (probs * (1.0 - th * th) * inv_n).to(x_c.dtype)
-    dx_c = draw @ weight
-    dw_c = draw.T @ x_c
-    return loss_c, dx_c, dw_c
+    """Single-GEMM Triton fused chunk forward+backward: computes loss_c, dx_c, dw_c with zero FP32 logit alloc."""
+    raw = F.linear(x_c, weight)  # [C, V] bf16, overwritten in-place with draw
+    C, V = raw.shape
+    losses = torch.empty((C,), device=raw.device, dtype=torch.float32)
+    _softcap_ce_kernel[(C,)](
+        raw, t_c, losses, raw.stride(0), V,
+        softcap=softcap, inv_n=inv_n, COMPUTE_GRAD=True,
+        BLOCK_V=4096, num_warps=8, num_stages=1,
+    )
+    dx_c = raw @ weight
+    dw_c = raw.T @ x_c
+    return losses.sum(), dx_c, dw_c
 
 
 class ChunkedSoftcapLinearCE(torch.autograd.Function):
@@ -458,19 +517,19 @@ def parse_args():
     p.add_argument("--data-dir", type=str, default="data/fineweb10B")
     p.add_argument("--steps", type=int, default=90)
     p.add_argument("--seq-len", type=int, default=1024)
-    p.add_argument("--micro-batch", type=int, default=8)
-    p.add_argument("--grad-accum", type=int, default=16)
+    p.add_argument("--micro-batch", type=int, default=16)
+    p.add_argument("--grad-accum", type=int, default=8)
     p.add_argument("--val-tokens", type=int, default=1048576)
     p.add_argument("--val-batch", type=int, default=8)
     p.add_argument("--val-seq-len", type=int, default=2048)
     p.add_argument("--val-every", type=int, default=0, help="0 = only at end")
     p.add_argument("--target-val-loss", type=float, default=0.0, help="Stop early if val_loss <= target")
-    p.add_argument("--ce-chunk-size", type=int, default=2048)
+    p.add_argument("--ce-chunk-size", type=int, default=4096)
     p.add_argument("--muon-lr", type=float, default=0.05)
     p.add_argument("--adam-embed-lr", type=float, default=0.6)
     p.add_argument("--adam-head-lr", type=float, default=0.008)
     p.add_argument("--adam-scalar-lr", type=float, default=0.04)
-    p.add_argument("--adam-mode", type=str, default="foreach", choices=["default", "foreach", "fused"])
+    p.add_argument("--adam-mode", type=str, default="fused", choices=["default", "foreach", "fused"])
     p.add_argument("--batched-muon", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--cooldown-frac", type=float, default=0.4)
     p.add_argument("--warmup-steps", type=int, default=2)
@@ -535,11 +594,9 @@ def main():
         for g in opt.param_groups:
             g["initial_lr"] = g["lr"]
 
-    global _softcap_ce_chunk_fwd, _softcap_ce_chunk_fwd_bwd, zeropower_via_newtonschulz5
+    global zeropower_via_newtonschulz5
     if args.compile:
         trunk_fn = torch.compile(model.forward_trunk, dynamic=False, mode="default")
-        _softcap_ce_chunk_fwd = torch.compile(_softcap_ce_chunk_fwd, dynamic=False, mode="default")
-        _softcap_ce_chunk_fwd_bwd = torch.compile(_softcap_ce_chunk_fwd_bwd, dynamic=False, mode="default")
         zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5, dynamic=False, mode="default")
     else:
         trunk_fn = model.forward_trunk
