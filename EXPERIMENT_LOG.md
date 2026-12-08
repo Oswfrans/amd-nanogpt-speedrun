@@ -36,3 +36,20 @@
   | 75 | 9.83M | 501.25s | 5.3738 |
   | 90 | 11.80M | **602.43s** | **5.2261** |
 - **Throughput**: `19,581 tok/s` (`6693.7 ms/step`), `compile_warmup_s = 3.43s` (cached), `peak_mem_gib = 5.81 GiB`.
+
+### Wave 1 — Systems & Kernel Optimization Sprint (`45b64e8` -> `cbe4584`)
+- **Audit Fixes & Core Systems (`45b64e8`)**:
+  - Fixed periodic `val_dt` contamination of `train_time_s` and shard-0 warmup reload.
+  - Eliminated 16×/step `.item()` host syncs inside `grad_accum`.
+  - Replaced 2-GEMM recomputed `ChunkedSoftcapLinearCE` with exact 1-GEMM forward-backward fused chunked CE (grad-checked `loss_diff=0.0, dx_diff=1.9e-6`).
+  - Batched 48 Muon NS calls into 4 shape-grouped 3D NS calls + `AdamW(fused=True)` + 64-slot pinned `uint16` ring buffer (caught & fixed a 1-slot async DMA race during parity check!).
+- **Micro-Benchmark Sweep Findings on `gfx1151`**:
+  - `micro_batch=16, grad_accum=8, ce_chunk_size=4096, adam=fused` beat `mb=8`, `mb=32`, `T=2048`, and `c=8192`.
+  - **`TORCH_BLAS_PREFER_HIPBLASLT=1` is 17% slower (`18,208` vs `21,929 tok/s`)** than rocBLAS on `gfx1151` — explicitly pinned `HIPBLASLT=0`.
+  - `PYTORCH_TUNABLEOP_ENABLED=1` stalled >5 min in tuning with 0-byte CSV — aborted in favor of custom Triton CE.
+- **Wave32 Triton Fused Softcap-CE Kernel (`cbe4584`)**:
+  - Profiling showed `ce_fwd_bwd` was 26% of step time (`194.4 ms/mb`), with ~21 ms/chunk spent on un-fused FP32 logit/softmax memory traffic.
+  - Wrote custom `@triton.jit` `_softcap_ce_kernel` (`BLOCK_V=4096, num_warps=8, num_stages=1`), online FP32 `logsumexp` + in-place BF16 `draw` overwrite (zero FP32 `[C, V]` allocation; grad-checked `loss_diff=0.0, dx/dw_diff=3.05e-5`). Cut CE from `194.4 -> 128.7 ms/mb`.
+- **Wave 1 Tier 1 Verification (`w1_tier1`, `cbe4584`)**:
+  - **`train_time_s = 515.17s` (`8.59 min`)** vs v0 **`602.43s` (`10.04 min`)** — **-87.3s (-14.5%)** pure wall-clock speedup!
+  - **`val_loss = 5.2263`** vs v0 `5.2261` (exact parity), **`22,898 tok/s`** (**+16.9%** sustained), `peak_mem = 8.72 GiB`, `compile_warmup_s = 3.87s`.
