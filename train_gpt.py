@@ -975,7 +975,7 @@ def main():
                 for n, p in model.named_parameters():
                     pf = p.detach().float()
                     blended = torch.lerp(pf, ema_state[n], args.ema_blend)
-                    if p.ndim >= 2:
+                    if p.ndim >= 2 and "ve_lambdas" not in n:
                         norm_before = pf.norm()
                         norm_after = blended.norm()
                         if norm_after > 0:
