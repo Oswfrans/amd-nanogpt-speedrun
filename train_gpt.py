@@ -230,7 +230,7 @@ class HalfTruncateRoPE(nn.Module):
 
 class CausalSelfAttention(nn.Module):
     def __init__(self, dim: int, num_heads: int, head_dim: int, has_ve: bool,
-                 has_xsa: bool = False, key_offset: bool = False):
+                 has_xsa: bool = False, key_offset: bool = False, paired: bool = False):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
@@ -238,6 +238,7 @@ class CausalSelfAttention(nn.Module):
         self.has_ve = has_ve
         self.has_xsa = has_xsa
         self.key_offset = key_offset
+        self.paired = paired
         std = 0.5 * (dim ** -0.5)
         bound = (3 ** 0.5) * std
         self.qkv_w = nn.Parameter(torch.empty(3 * self.hdim, dim, dtype=torch.bfloat16).uniform_(-bound, bound))
@@ -247,6 +248,7 @@ class CausalSelfAttention(nn.Module):
         if self.ve_gate is not None:
             nn.init.zeros_(self.ve_gate.weight)
         self.attn_scale = 0.12
+        self.register_buffer("attn_scale_mul", torch.tensor(1.0, dtype=torch.bfloat16), persistent=False)
 
     def forward(self, x: Tensor, rope: HalfTruncateRoPE, ve: Tensor | None, ve_lambdas: Tensor | None) -> Tensor:
         B, T, C = x.shape
@@ -259,21 +261,32 @@ class CausalSelfAttention(nn.Module):
                 v = ve_lambdas[0].to(v.dtype) * v + (ve_lambdas[1].to(v.dtype) * vg) * ve_h
             else:
                 v = ve_lambdas[0].to(v.dtype) * v + ve_lambdas[1].to(v.dtype) * ve_h
-        q = norm(q).transpose(1, 2)
-        k = norm(k).transpose(1, 2)
         v_bthd = v
-        v = v.transpose(1, 2).contiguous()
-        q = rope(q).contiguous()
-        k = rope(k)
-        if self.key_offset:
-            # Shift stationary half (dims 64..128) by 1 token backward
-            k_rot = k[..., :64]
-            k_stat = k[..., 64:]
-            k_stat_shifted = torch.cat([k_stat[:, :, :1, :], k_stat[:, :, :-1, :]], dim=2)
-            k = torch.cat([k_rot, k_stat_shifted], dim=-1)
-        k = k.contiguous()
-        y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.attn_scale)
-        y = y.transpose(1, 2).contiguous()  # [B, T, H, D]
+        if self.paired:
+            # Interleave adjacent head pairs along sequence axis: [B, T, H, D] -> [B, H//2, 2*T, D]
+            H2 = self.num_heads // 2
+            q = norm(q).reshape(B, 2 * T, H2, self.head_dim).transpose(1, 2)
+            k = norm(k).reshape(B, 2 * T, H2, self.head_dim).transpose(1, 2)
+            v = v.reshape(B, 2 * T, H2, self.head_dim).transpose(1, 2).contiguous()
+            q = (rope(q) * self.attn_scale_mul).contiguous()
+            k = rope(k).contiguous()
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.attn_scale)
+            y = y.transpose(1, 2).contiguous().reshape(B, T, self.num_heads, self.head_dim)
+        else:
+            q = norm(q).transpose(1, 2)
+            k = norm(k).transpose(1, 2)
+            v = v.transpose(1, 2).contiguous()
+            q = (rope(q) * self.attn_scale_mul).contiguous()
+            k = rope(k)
+            if self.key_offset:
+                # Shift stationary half (dims 64..128) by 1 token backward
+                k_rot = k[..., :64]
+                k_stat = k[..., 64:]
+                k_stat_shifted = torch.cat([k_stat[:, :, :1, :], k_stat[:, :, :-1, :]], dim=2)
+                k = torch.cat([k_rot, k_stat_shifted], dim=-1)
+            k = k.contiguous()
+            y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.attn_scale)
+            y = y.transpose(1, 2).contiguous()  # [B, T, H, D]
         if self.xsa_alpha is not None:
             dot = (y * v_bthd).sum(dim=-1, keepdim=True)
             denom = v_bthd.square().sum(dim=-1, keepdim=True).clamp_min(1e-8)
@@ -297,9 +310,12 @@ class MLP(nn.Module):
 
 class Block(nn.Module):
     def __init__(self, dim: int, num_heads: int, head_dim: int, mlp_dim: int,
-                 has_attn: bool = True, has_ve: bool = False, has_xsa: bool = False, key_offset: bool = False):
+                 has_attn: bool = True, has_ve: bool = False, has_xsa: bool = False,
+                 key_offset: bool = False, paired: bool = False):
         super().__init__()
-        self.attn = CausalSelfAttention(dim, num_heads, head_dim, has_ve, has_xsa=has_xsa, key_offset=key_offset) if has_attn else None
+        self.attn = CausalSelfAttention(
+            dim, num_heads, head_dim, has_ve, has_xsa=has_xsa, key_offset=key_offset, paired=paired
+        ) if has_attn else None
         self.mlp = MLP(dim, mlp_dim)
 
     def forward(self, x: Tensor, rope: HalfTruncateRoPE, ve: Tensor | None, ve_lambdas: Tensor | None) -> Tensor:
@@ -501,6 +517,7 @@ class GPTConfig:
     ce_chunk_size: int = 4096
     ngram_vocab_size: int = 0
     ngram_sign_pool_rows: int = 8192
+    paired_heads: bool = True
 
 
 class GPT(nn.Module):
@@ -539,11 +556,12 @@ class GPT(nn.Module):
             self.ngram_embed = None
             self.ngram_lambdas = None
 
-        self.rope = HalfTruncateRoPE(cfg.head_dim, cfg.max_seq_len)
+        self.rope = HalfTruncateRoPE(cfg.head_dim, cfg.max_seq_len * 2)
         # #92 Sparse topology: 7 attention layers (0,1,2,3,5,7,9), 10 MLPs (0..9, mlp_dim=2816)
         self.attn_layers = {0, 1, 2, 3, 5, 7, 9}
         self.xsa_layers = {1, 3}
-        self.key_offset_layers = {1, 3, 5, 7, 9}
+        self.paired_layers = {0, 2, 5} if cfg.paired_heads else set()
+        self.key_offset_layers = {1, 3, 7, 9} | ({5} if not cfg.paired_heads else set())
         self.blocks = nn.ModuleList([
             Block(
                 cfg.model_dim, cfg.num_heads, cfg.head_dim, cfg.mlp_dim,
@@ -551,6 +569,7 @@ class GPT(nn.Module):
                 has_ve=(i in self.ve_layer_map),
                 has_xsa=(i in self.xsa_layers),
                 key_offset=(i in self.key_offset_layers),
+                paired=(i in self.paired_layers),
             )
             for i in range(cfg.num_layers)
         ])
@@ -779,6 +798,8 @@ def parse_args():
     p.add_argument("--batched-muon", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--prefix-loss", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--paired-heads", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--adam-every-2", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ema-start-frac", type=float, default=0.65)
     p.add_argument("--ema-blend", type=float, default=0.55)
@@ -821,6 +842,7 @@ def main():
         max_seq_len=max(args.seq_len * (2 if args.seq_schedule == "1024_2048" else 1), args.val_seq_len),
         ce_chunk_size=args.ce_chunk_size,
         ngram_vocab_size=args.ngram_vocab,
+        paired_heads=args.paired_heads,
     )
     model = GPT(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
@@ -981,7 +1003,7 @@ def main():
             scale_mul = 0.2 * math.log(2.0) + 1.0
             for blk in model.blocks:
                 if blk.attn is not None:
-                    blk.attn.attn_scale *= scale_mul
+                    blk.attn.attn_scale_mul.fill_(scale_mul)
             yarn_applied = True
             print(f"  [yarn @ step {step}] Switched to seq_len={args.seq_len*2} (mb={args.micro_batch//2}) + YaRN (attn_scale*={scale_mul:.4f})")
 
@@ -1070,12 +1092,21 @@ def main():
             (loss * cur_inv_ga).backward()
             loss_accum_gpu.add_(loss.detach())
 
-        # AdamW-only gradient norm clipping so Muon/ANVIL runs unchoked
+        # AdamW-only gradient norm clipping so Muon/ANVIL runs unchoked; optionally step large embed/head Adam every 2 steps
+        step_adam_emb = (not args.adam_every_2) or (cur_ga < 2) or (step % 2 == 1) or (step == args.steps - 1) or (is_tied and step + 1 == untie_step)
         if args.grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(adam_clip_params, args.grad_clip)
-        for opt in optimizers:
-            opt.step()
-        model.zero_grad(set_to_none=True)
+            clip_list = adam_clip_params if step_adam_emb else scalar_params
+            torch.nn.utils.clip_grad_norm_(clip_list, args.grad_clip)
+        opt_muon.step()
+        opt_adam_scalar.step()
+        opt_muon.zero_grad(set_to_none=True)
+        opt_adam_scalar.zero_grad(set_to_none=True)
+        if step_adam_emb:
+            opt_adam_emb.step()
+            opt_adam_emb.zero_grad(set_to_none=True)
+            if opt_ngram is not None:
+                opt_ngram.step()
+                opt_ngram.zero_grad(set_to_none=True)
         steps_done = step + 1
         tokens_seen += train_loader.batch_size * train_loader.seq_len * cur_ga
 
