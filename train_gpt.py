@@ -425,6 +425,82 @@ def _softcap_ce_kernel(
             tl.store(row_ptr + offs, draw.to(tl.bfloat16), mask=mask)
 
 
+from canonical_mask import build_canonical_mask
+
+
+@triton.jit
+def _softcap_ce_eval_dual_kernel(
+    raw_ptr,
+    prev_ptr,
+    targets_ptr,
+    mask_ptr,
+    losses_raw_ptr,
+    losses_canon_ptr,
+    stride_row,
+    stride_mask_row,
+    V,
+    softcap: tl.constexpr,
+    BLOCK_V: tl.constexpr,
+):
+    """Single-pass Triton eval kernel returning BOTH raw CE and legal GPT-2 canonical-masked CE."""
+    row = tl.program_id(0).to(tl.int64)
+    row_ptr = raw_ptr + row * stride_row
+    prev_tok = tl.load(prev_ptr + row).to(tl.int64)
+    t0 = tl.load(targets_ptr + row)
+    valid0 = (t0 >= 0) & (t0 < V)
+    mask_row_ptr = mask_ptr + prev_tok * stride_mask_row
+    inv_75 = 1.0 / 7.5
+
+    m_raw = -float("inf")
+    s_raw = 0.0
+    m_can = -float("inf")
+    s_can = 0.0
+    for col in range(0, V, BLOCK_V):
+        offs = col + tl.arange(0, BLOCK_V)
+        in_v = offs < V
+        r = tl.load(row_ptr + offs, mask=in_v, other=0.0).to(tl.float32)
+        logits = softcap * tl.sigmoid((r + 5.0) * inv_75)
+
+        logits_raw = tl.where(in_v, logits, -float("inf"))
+        mb_r = tl.max(logits_raw, axis=0)
+        mn_r = tl.maximum(m_raw, mb_r)
+        s_raw = s_raw * tl.exp(m_raw - mn_r) + tl.sum(tl.exp(logits_raw - mn_r), axis=0)
+        m_raw = mn_r
+
+        byte_idx = offs >> 3
+        bit_idx = offs & 7
+        m_byte = tl.load(mask_row_ptr + byte_idx, mask=in_v, other=0).to(tl.int32)
+        is_banned = ((m_byte >> bit_idx) & 1) != 0
+        logits_can = tl.where(in_v & (~is_banned), logits, -float("inf"))
+        mb_c = tl.max(logits_can, axis=0)
+        mn_c = tl.maximum(m_can, mb_c)
+        s_can = s_can * tl.exp(m_can - mn_c) + tl.sum(tl.exp(logits_can - mn_c), axis=0)
+        m_can = mn_c
+
+    lse_raw = m_raw + tl.log(s_raw)
+    lse_can = m_can + tl.log(s_can)
+    safe_t0 = tl.where(valid0, t0, 0)
+    r_t0 = tl.load(row_ptr + safe_t0, mask=valid0, other=0.0).to(tl.float32)
+    t_logit = softcap * tl.sigmoid((r_t0 + 5.0) * inv_75)
+    tl.store(losses_raw_ptr + row, tl.where(valid0, lse_raw - t_logit, 0.0))
+    tl.store(losses_canon_ptr + row, tl.where(valid0, lse_can - t_logit, 0.0))
+
+
+def _softcap_ce_chunk_fwd_dual(
+    x_c: Tensor, weight: Tensor, prev_c: Tensor, t_c: Tensor, canon_mask: Tensor, softcap: float
+) -> tuple[Tensor, Tensor]:
+    raw = F.linear(x_c, weight)
+    C, V = raw.shape
+    l_raw = torch.empty((C,), device=raw.device, dtype=torch.float32)
+    l_can = torch.empty((C,), device=raw.device, dtype=torch.float32)
+    _softcap_ce_eval_dual_kernel[(C,)](
+        raw, prev_c, t_c, canon_mask, l_raw, l_can,
+        raw.stride(0), canon_mask.stride(0), V,
+        softcap=softcap, BLOCK_V=4096, num_warps=8, num_stages=1,
+    )
+    return l_raw.sum(), l_can.sum()
+
+
 def _softcap_ce_chunk_fwd(x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: float) -> Tensor:
     raw = F.linear(x_c, weight)
     C, V = raw.shape
@@ -542,11 +618,11 @@ class GPT(nn.Module):
         nn.init.zeros_(self.smear_gate.weight)
         self.smear_lambda = nn.Parameter(torch.zeros(1, dtype=torch.float32))
 
-        # Single-GPU Bigram + Trigram hash table + sign trick (FP32 master when enabled)
+        # Single-GPU Sparse BF16 Bigram + Trigram hash table + sign trick
         self.ngram_layers = {0, 1, 4, 5, 8}
         if cfg.ngram_vocab_size > 0:
             assert cfg.ngram_vocab_size % 2 == 0
-            self.ngram_embed = nn.Embedding(cfg.ngram_vocab_size, cfg.model_dim, dtype=torch.float32)
+            self.ngram_embed = nn.Embedding(cfg.ngram_vocab_size, cfg.model_dim, dtype=torch.bfloat16, sparse=True)
             nn.init.zeros_(self.ngram_embed.weight)
             sign_pool = torch.randn(cfg.ngram_sign_pool_rows, cfg.model_dim).sign().bfloat16()
             sign_pool[sign_pool == 0] = 1.0
@@ -582,7 +658,7 @@ class GPT(nn.Module):
         self.skip_weights = nn.Parameter(torch.ones(4, dtype=torch.float32))
         self.ve_lambdas = nn.Parameter(torch.full((cfg.num_layers, 2), 0.5, dtype=torch.float32))
 
-    def _compute_ngram(self, idx: Tensor) -> Tensor | None:
+    def compute_ngram(self, idx: Tensor) -> Tensor | None:
         if self.ngram_embed is None:
             return None
         T = idx.size(1)
@@ -598,18 +674,17 @@ class GPT(nn.Module):
         bi_sign = ((48271 * x0) ^ (30011 * x1)) & sign_mask
         tri_sign = ((58699 * x0) ^ (39779 * x1) ^ (26801 * x2)) & sign_mask
         return (
-            self.ngram_embed(bi_id).bfloat16() * self.ngram_sign_pool[bi_sign]
-            + self.ngram_embed(tri_id).bfloat16() * self.ngram_sign_pool[tri_sign]
+            self.ngram_embed(bi_id) * self.ngram_sign_pool[bi_sign]
+            + self.ngram_embed(tri_id) * self.ngram_sign_pool[tri_sign]
         )
 
-    def forward_trunk(self, idx: Tensor, embed_w: Tensor) -> Tensor:
+    def forward_trunk(self, idx: Tensor, embed_w: Tensor, x_ngram: Tensor | None = None) -> Tensor:
         x = F.embedding(idx, embed_w.bfloat16())
         # Smear: 1-token lookback before initial RMSNorm
         gate = torch.sigmoid(self.smear_gate(x[:, 1:, :12].float())).to(x.dtype)
         x = torch.cat([x[:, :1], x[:, 1:] + self.smear_lambda.to(x.dtype) * gate * x[:, :-1]], dim=1)
         x = norm(x)
         x0 = x
-        x_ngram = self._compute_ngram(idx)
         ve_list = [ve(idx).bfloat16() for ve in self.value_embeds]
         skip_connections: list[Tensor] = []
 
@@ -741,6 +816,37 @@ class Muon(torch.optim.Optimizer):
                     p_slice.add_(u, alpha=-lr * scale)
 
 
+class SparseRowRMSAdam(torch.optim.Optimizer):
+    """Sparse row-RMS Adam (beta1=0, 1 FP32 scalar/row) for large BF16 n-gram tables (<1ms/step)."""
+
+    def __init__(self, params, lr: float = 0.05, beta2: float = 0.95, weight_decay: float = 0.02, eps: float = 1e-8):
+        super().__init__(params, dict(lr=lr, beta2=beta2, weight_decay=weight_decay, eps=eps))
+
+    @torch.no_grad()
+    def step(self):
+        for group in self.param_groups:
+            lr, beta2, wd, eps = group["lr"], group["beta2"], group["weight_decay"], group["eps"]
+            for p in group["params"]:
+                g = p.grad
+                if g is None:
+                    continue
+                g = g.coalesce()
+                idx = g.indices()[0]
+                if idx.numel() == 0:
+                    continue
+                vals = g.values().float()
+                state = self.state[p]
+                if "v" not in state:
+                    state["v"] = torch.zeros(p.size(0), device=p.device, dtype=torch.float32)
+                v_row = state["v"][idx]
+                v_row = beta2 * v_row + (1.0 - beta2) * vals.square().mean(dim=-1)
+                state["v"][idx] = v_row
+                upd = vals * (v_row + eps).rsqrt().unsqueeze(-1)
+                w_old = p.data[idx].float()
+                w_new = w_old * (1.0 - lr * wd) - lr * upd
+                p.data[idx] = w_new.to(p.dtype)
+
+
 # -----------------------------------------------------------------------------
 # Training & Evaluation
 
@@ -753,22 +859,35 @@ def get_lr_mul(step: int, total_steps: int, cooldown_frac: float = 0.4) -> float
 
 
 @torch.no_grad()
-def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_size: int, embed_w: Tensor) -> float:
+def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_size: int,
+             embed_w: Tensor, canon_mask: Tensor | None = None) -> tuple[float, float]:
     model.eval()
-    loss_sum = torch.zeros((), device=val_loader.device, dtype=torch.float32)
+    loss_raw_sum = torch.zeros((), device=val_loader.device, dtype=torch.float32)
+    loss_can_sum = torch.zeros((), device=val_loader.device, dtype=torch.float32)
     w_bf16 = model.lm_head.bfloat16()
     total_tokens = 0
     for x, y in val_loader:
-        h = trunk_fn(x, embed_w)
+        x_ng = model.compute_ngram(x)
+        h = trunk_fn(x, embed_w, x_ng)
         h_flat = h.reshape(-1, h.size(-1))
+        x_flat = x.reshape(-1)
         y_flat = y.reshape(-1)
         N = h_flat.size(0)
         for start in range(0, N, ce_chunk_size):
             end = min(start + ce_chunk_size, N)
-            loss_sum += _softcap_ce_chunk_fwd(h_flat[start:end], w_bf16, y_flat[start:end], model.cfg.softcap)
+            if canon_mask is not None:
+                lr_c, lc_c = _softcap_ce_chunk_fwd_dual(
+                    h_flat[start:end], w_bf16, x_flat[start:end], y_flat[start:end], canon_mask, model.cfg.softcap
+                )
+                loss_raw_sum += lr_c
+                loss_can_sum += lc_c
+            else:
+                loss_raw_sum += _softcap_ce_chunk_fwd(h_flat[start:end], w_bf16, y_flat[start:end], model.cfg.softcap)
         total_tokens += N
     model.train()
-    return (loss_sum / total_tokens).item()
+    raw_val = (loss_raw_sum / total_tokens).item()
+    can_val = (loss_can_sum / total_tokens).item() if canon_mask is not None else float("nan")
+    return raw_val, can_val
 
 
 def parse_args():
@@ -800,6 +919,7 @@ def parse_args():
     p.add_argument("--prefix-loss", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--paired-heads", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--adam-every-2", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--canon-mask", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ema-start-frac", type=float, default=0.65)
     p.add_argument("--ema-blend", type=float, default=0.55)
@@ -888,13 +1008,10 @@ def main():
     opt_adam_scalar = torch.optim.AdamW([
         {"params": scalar_params, "lr": args.adam_scalar_lr, "weight_decay": 0.0},
     ], betas=(0.8, 0.95), **adam_common)
-    adam_clip_params = embed_params + ve_params + head_params + scalar_params + ngram_params
+    adam_clip_params = embed_params + ve_params + head_params + scalar_params
     optimizers = [opt_muon, opt_adam_emb, opt_adam_scalar]
     if ngram_params:
-        ngram_kwargs = dict(betas=(0.5, 0.95), eps=1e-10, weight_decay=args.ngram_wd)
-        if args.adam_mode == "fused":
-            ngram_kwargs["fused"] = True
-        opt_ngram = torch.optim.AdamW([{"params": ngram_params, "lr": args.ngram_lr}], **ngram_kwargs)
+        opt_ngram = SparseRowRMSAdam(ngram_params, lr=args.ngram_lr, beta2=0.95, weight_decay=args.ngram_wd)
         optimizers.append(opt_ngram)
     else:
         opt_ngram = None
@@ -923,7 +1040,8 @@ def main():
         init_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         for _ in range(args.warmup_steps):
             wx, wy = train_loader.next_batch()
-            h = trunk_fn(wx, model.lm_head if args.untie_frac > 0.0 else model.embed.weight)
+            w_ng = model.compute_ngram(wx)
+            h = trunk_fn(wx, model.lm_head if args.untie_frac > 0.0 else model.embed.weight, w_ng)
             wy_flat = wy.reshape(-1)
             if args.mtp or args.prefix_loss:
                 wy1 = F.pad(wy[:, 1:], (0, 1), value=-1).reshape(-1) if args.mtp else None
@@ -945,17 +1063,19 @@ def main():
         if args.seq_schedule == "1024_2048":
             wx2 = torch.randint(0, 50256, (args.micro_batch // 2, args.seq_len * 2), device=device, dtype=torch.int32)
             wy2_t = torch.randint(0, 50256, (args.micro_batch // 2, args.seq_len * 2), device=device, dtype=torch.int64)
-            h2 = trunk_fn(wx2, model.lm_head if args.untie_frac > 0.0 else model.embed.weight)
+            w_ng2 = model.compute_ngram(wx2)
+            h2 = trunk_fn(wx2, model.lm_head if args.untie_frac > 0.0 else model.embed.weight, w_ng2)
             loss2 = ChunkedSoftcapLinearCE.apply(
                 h2.reshape(-1, h2.size(-1)), model.lm_head, wy2_t.reshape(-1), cfg.softcap, cfg.ce_chunk_size
             )
             loss2.backward()
             model.zero_grad(set_to_none=True)
-            del wx2, wy2_t, h2, loss2
+            del wx2, wy2_t, w_ng2, h2, loss2
         if args.val_seq_len != args.seq_len or args.val_batch != args.micro_batch:
             with torch.no_grad():
                 vx, vy = next(iter(val_loader))
-                vh = trunk_fn(vx, model.lm_head if args.untie_frac > 0.0 else model.embed.weight)
+                v_ng = model.compute_ngram(vx)
+                vh = trunk_fn(vx, model.lm_head if args.untie_frac > 0.0 else model.embed.weight, v_ng)
                 _ = _softcap_ce_chunk_fwd(
                     vh.reshape(-1, vh.size(-1))[: cfg.ce_chunk_size],
                     model.lm_head.bfloat16(),
@@ -1075,7 +1195,8 @@ def main():
         loss_accum_gpu = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(cur_ga):
             x, y = train_loader.next_batch()
-            h = trunk_fn(x, cur_embed_w)
+            x_ng = model.compute_ngram(x)
+            h = trunk_fn(x, cur_embed_w, x_ng)
             y_flat = y.reshape(-1)
             if w1_mtp > 0.0 or w2_mtp > 0.0 or w_pref > 0.0:
                 y1 = F.pad(y[:, 1:], (0, 1), value=-1).reshape(-1) if w1_mtp > 0.0 else None
@@ -1113,13 +1234,14 @@ def main():
         if args.ema and steps_done >= ema_start_step and steps_done % 4 == 0:
             with torch.no_grad():
                 if ema_state is None:
-                    ema_state = {n: p.detach().float().clone() for n, p in model.named_parameters()}
+                    ema_state = {n: p.detach().float().clone() for n, p in model.named_parameters() if "ngram_embed" not in n}
                     ema_count = 1
                 else:
                     ema_count += 1
                     rate = 2.0 / (ema_count + 1.0)
                     for n, p in model.named_parameters():
-                        ema_state[n].lerp_(p.detach().float(), rate)
+                        if n in ema_state:
+                            ema_state[n].lerp_(p.detach().float(), rate)
 
         is_log = (steps_done % args.log_every == 0) or (step == 0) or (steps_done == args.steps)
         is_val = (args.val_every > 0 and steps_done % args.val_every == 0 and steps_done != args.steps)
@@ -1139,7 +1261,7 @@ def main():
                       f"{ms_per_step:7.1f} ms/step | {tok_per_s:8,.0f} tok/s")
             if is_val:
                 t_val0 = time.perf_counter()
-                vl = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size, cur_embed_w)
+                vl, _ = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size, cur_embed_w)
                 torch.cuda.synchronize()
                 val_dt = time.perf_counter() - t_val0
                 total_val_time_s += val_dt
@@ -1156,10 +1278,13 @@ def main():
     gc.enable()
 
     # Final validation if we didn't just evaluate on the last step
+    final_val_loss_canon = float("nan")
     if not (args.target_val_loss > 0.0 and final_val_loss <= args.target_val_loss):
         if args.ema and ema_state is not None:
             with torch.no_grad():
                 for n, p in model.named_parameters():
+                    if n not in ema_state:
+                        continue
                     pf = p.detach().float()
                     blended = torch.lerp(pf, ema_state[n], args.ema_blend)
                     if p.ndim >= 2 and "ve_lambdas" not in n:
@@ -1169,8 +1294,15 @@ def main():
                             blended.mul_(norm_before / norm_after)
                     p.copy_(blended.to(p.dtype))
         final_embed_w = model.lm_head if is_tied else model.embed.weight
+        canon_mask = None
+        if args.canon_mask:
+            t_cm0 = time.perf_counter()
+            canon_mask = torch.from_numpy(build_canonical_mask(cfg.vocab_size)).to(device)
+            print(f"Built canonical BPE mask ({canon_mask.shape}) in {time.perf_counter() - t_cm0:.2f}s")
         t_val0 = time.perf_counter()
-        final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size, final_embed_w)
+        final_val_loss, final_val_loss_canon = evaluate(
+            model, trunk_fn, val_loader, cfg.ce_chunk_size, final_embed_w, canon_mask=canon_mask
+        )
         torch.cuda.synchronize()
         total_val_time_s += time.perf_counter() - t_val0
 
@@ -1180,7 +1312,8 @@ def main():
     avg_tok_s = tokens_seen / max(train_time_s, 1e-6)
 
     print("=== SUMMARY ===")
-    print(f"run_name={args.run_name} | steps_done={steps_done} | tokens_seen={tokens_seen:,} | final_val_loss={final_val_loss:.4f} | last_train_loss={last_train_loss:.4f}")
+    print(f"run_name={args.run_name} | steps_done={steps_done} | tokens_seen={tokens_seen:,} | "
+          f"final_val_loss={final_val_loss:.4f} | final_val_loss_canon={final_val_loss_canon:.4f} | last_train_loss={last_train_loss:.4f}")
     print(f"train_time_s={train_time_s:.2f} | compile_warmup_s={compile_warmup_s:.2f} | "
           f"val_time_s={total_val_time_s:.2f} | total_wall_s={total_wall_s:.2f}")
     print(f"step_time_ms={avg_step_ms:.1f} | tokens_per_sec={avg_tok_s:,.0f} | peak_mem_gib={peak_mem_gib:.2f}")
