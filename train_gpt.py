@@ -815,8 +815,10 @@ def main():
     print(f"Val: {args.val_tokens:,} tokens (batch={args.val_batch}, seq={args.val_seq_len}) | "
           f"compile={args.compile} | chunk={args.ce_chunk_size} | adam={args.adam_mode} | batched_muon={args.batched_muon}")
 
+    if args.seq_schedule == "1024_2048":
+        assert args.micro_batch % 2 == 0, "--seq-schedule 1024_2048 requires even --micro-batch"
     cfg = GPTConfig(
-        max_seq_len=max(args.seq_len, args.val_seq_len),
+        max_seq_len=max(args.seq_len * (2 if args.seq_schedule == "1024_2048" else 1), args.val_seq_len),
         ce_chunk_size=args.ce_chunk_size,
         ngram_vocab_size=args.ngram_vocab,
     )
@@ -864,7 +866,7 @@ def main():
     opt_adam_scalar = torch.optim.AdamW([
         {"params": scalar_params, "lr": args.adam_scalar_lr, "weight_decay": 0.0},
     ], betas=(0.8, 0.95), **adam_common)
-    adam_clip_params = embed_params + ve_params + head_params + scalar_params
+    adam_clip_params = embed_params + ve_params + head_params + scalar_params + ngram_params
     optimizers = [opt_muon, opt_adam_emb, opt_adam_scalar]
     if ngram_params:
         ngram_kwargs = dict(betas=(0.5, 0.95), eps=1e-10, weight_decay=args.ngram_wd)
@@ -1075,7 +1077,7 @@ def main():
             opt.step()
         model.zero_grad(set_to_none=True)
         steps_done = step + 1
-        tokens_seen += args.micro_batch * args.seq_len * cur_ga
+        tokens_seen += train_loader.batch_size * train_loader.seq_len * cur_ga
 
         if args.ema and steps_done >= ema_start_step and steps_done % 4 == 0:
             with torch.no_grad():
