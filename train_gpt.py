@@ -559,14 +559,16 @@ def zeropower_via_anvil6(G: Tensor) -> Tensor:
 
 
 class Muon(torch.optim.Optimizer):
-    """ANVIL / NorMuon with split Q/K/V, shape-batched 3D cascade, lane equalizer, and cautious WD."""
+    """ANVIL / NorMuon with twin-rail momentum, split Q/K/V, shape-batched 3D cascade, lane equalizer, cautious WD."""
 
     def __init__(self, params, lr: float = 0.035, momentum: float = 0.95, nesterov: bool = True,
                  weight_decay: float = 0.0, beta2: float = 0.9, batched: bool = True,
-                 split_qkv: bool = True, normuon: bool = True):
+                 split_qkv: bool = True, normuon: bool = True,
+                 fast_beta: float = 0.85, slow_beta: float = 0.98, fast_weight: float = 1.0):
         defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov,
                         weight_decay=weight_decay, beta2=beta2, batched=batched,
-                        split_qkv=split_qkv, normuon=normuon)
+                        split_qkv=split_qkv, normuon=normuon,
+                        fast_beta=fast_beta, slow_beta=slow_beta, fast_weight=fast_weight)
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -579,6 +581,9 @@ class Muon(torch.optim.Optimizer):
             beta2 = group["beta2"]
             split_qkv = group["split_qkv"]
             normuon = group["normuon"]
+            fast_beta = group["fast_beta"]
+            slow_beta = group["slow_beta"]
+            fast_weight = group["fast_weight"]
 
             # Collect 2D slices by shape (splitting fused [3*D, D] qkv_w into 3x [D, D])
             buckets: dict[tuple[int, int], list[tuple[Tensor, Tensor, int, int]]] = defaultdict(list)
@@ -587,12 +592,16 @@ class Muon(torch.optim.Optimizer):
                 if g is None:
                     continue
                 state = self.state[p]
-                if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(g, dtype=torch.float32)
-                buf = state["momentum_buffer"]
+                if "vel_fast" not in state:
+                    state["vel_fast"] = torch.zeros_like(g, dtype=torch.float32)
+                    state["vel_slow"] = torch.zeros_like(g, dtype=torch.float32)
+                vf = state["vel_fast"]
+                vs = state["vel_slow"]
                 g_f = g.float()
-                buf.lerp_(g_f, 1.0 - momentum)
-                g_eff = g_f.lerp(buf, momentum) if nesterov else buf
+                vf.lerp_(g_f, 1.0 - fast_beta)
+                vs.lerp_(g_f, 1.0 - slow_beta)
+                blend = vf if fast_weight >= 0.9999 else (fast_weight * vf + (1.0 - fast_weight) * vs)
+                g_eff = g_f.lerp(blend, momentum) if nesterov else blend
 
                 if split_qkv and p.size(0) == 3 * p.size(1):
                     d = p.size(1)
@@ -690,7 +699,8 @@ def parse_args():
     p.add_argument("--ema-start-frac", type=float, default=0.65)
     p.add_argument("--ema-blend", type=float, default=0.55)
     p.add_argument("--batch-schedule", type=str, default="none", choices=["none", "16k_32k_65k", "16k_32k_65k_131k"])
-    p.add_argument("--cooldown-frac", type=float, default=0.4)
+    p.add_argument("--twin-rail", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--cooldown-frac", type=float, default=0.45)
     p.add_argument("--warmup-steps", type=int, default=2)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--seed", type=int, default=1337)
@@ -876,8 +886,12 @@ def main():
             for g in opt.param_groups:
                 g["lr"] = g["initial_lr"] * lr_mul
         frac = min(step / max(min(300, args.steps // 4), 1), 1.0)
+        mom_cur = (1.0 - frac) * 0.85 + frac * 0.95
+        fast_w = 0.4385 if (args.twin_rail and prog >= 0.45) else 1.0
         for g in opt_muon.param_groups:
-            g["momentum"] = (1.0 - frac) * 0.85 + frac * 0.95
+            g["momentum"] = mom_cur
+            g["fast_beta"] = 0.85 if (args.twin_rail and prog >= 0.45) else mom_cur
+            g["fast_weight"] = fast_w
 
         # MTP weights decay linearly to 0 over first 70% of steps
         if args.mtp:

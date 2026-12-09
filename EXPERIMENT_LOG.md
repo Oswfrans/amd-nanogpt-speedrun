@@ -63,3 +63,10 @@
   - Fused Multi-Token Prediction (`t+1, t+2, t+3`) inside `_softcap_ce_kernel` (ZERO extra `lm_head` GEMM; grad-checked `loss_diff=0.0, dx_diff=7.6e-6`; eval strictly next-token only): cut `32K` from `266.40s -> 237.52s` (`val_loss=5.2208`).
   - `16K` tok/step (`ga=1`, `0.5×` LR): **`223.90s`** (`val_loss=5.2264` @ step 275, **2.69× faster than v0**); with Fused MTP: **`225.10s`** (`val_loss=5.2103`, `-0.0161` better val loss at same step).
   - Tail EMA (`w2_tier1_final`, 255 steps): `5.2658` at `207.99s` (EMA from 65% lags during steep early descent; keep `--no-ema` default for Tier 1, enable `--ema` for Tier 2/3).
+
+### Wave 3 — Mid-Scale Tier 2 Sprint (`f86d334` -> `w3_03b`)
+- **`w3_00_tier2_base`** (`f86d334`, 12L/3072mlp, 1000 steps = `39.32M` tok, `16k_32k_65k` ramp + MTP + EMA): `1783.68s` (`29.73m`, `22,045 tok/s`, `11.19 GiB`) -> `val_loss = 4.2154`.
+- **`w3_01_topo92_ropefix`** (`e5ed486`, #92 sparse 10L / 7-attn / 10-MLP `mlp_dim=2816` + Astra P1 `HalfTruncateRoPE` dim-pairing fix + EMA scalar fix + shard max check): **`1322.75s` (`22.05m`, `29,727 tok/s` = +34.8% faster!, `9.32 GiB`) -> `val_loss = 4.1830`** (`-461s` faster AND `-0.0324` lower val_loss at identical `39.32M` tokens!).
+- **`w3_02_ngram131k`**: Compact FP32 131K Bigram+Trigram hash table gave only `-0.0018` at step 700 (`4.6207` vs `4.6225`) while costing `-4% tok/s` (`27,913` vs `29,086 tok/s`). Aborted & reverted.
+- **`w3_03_twinrail_lr`**: Testing hot LR (`0.032/0.45/0.006`) at 16K collapsed to uniform `10.8259` at step 250–300. Aborted & reverted.
+- **`w3_03b_twinrail_tier2`**: Twin-Rail ANVIL momentum (`fast=0.85, slow=0.98`, blend `0.4385` after 45% steps) at proven stable LR (`0.025/0.30/0.004/0.02`), 1350 steps = `53.07M` tok: **`1792.35s` (`29.87m`, `29,608 tok/s`, `9.55 GiB`) -> `val_loss = 4.1025`** (`-0.1129` lower val_loss than `w3_00` in the exact same 30 minutes!).
