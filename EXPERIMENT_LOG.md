@@ -81,3 +81,8 @@
   - **Step 4500 (`361.27M` tok, `11839.32s` = `3.29h`)**: **`final_val_loss = 3.8183`** (`last_train_loss = 3.7028`)
   - **Throughput**: **`30,514 tok/s`** (**+55.8%** over v0 `19,581 tok/s`!), `peak_mem_gib = 9.55 GiB` / 31.04 GiB, `compile_warmup_s = 3.47s`, `val_time_s = 407.65s` (4 official 10.49M-tok evals), `total_wall_s = 12250.49s` (`3h 24m 10s`).
   - **Log**: `logs/tier3_hero_v2.log` (preserved locally, gitignored).
+
+### Sprint 2 — Closing the Gap Toward `<= 3.28` (`6319645` -> `s2_03`, Identical 1000-step / `39.32M`-tok Tier 2 Gate)
+- **`s2_01_init_tie_clip`** (`0787a9a`): Fixed `value_embeds ~ N(0, 0.01)` (100× noise reduction) & `lm_head ~ N(0, 0.005)`, tied `embed`/`lm_head` for first 70% of steps (`betas=(0.5, 0.95)`, untie copying Adam + EMA state with zero recompile), AdamW-only grad clip (`1.0` leaving Muon/ANVIL unchoked at `0.032`) -> **`4.1764`** (`1325.28s`, `29,670 tok/s`, `-0.0066` vs `w3_01` `4.1830`).
+- **`s2_02_seq2048_yarn`** (`3210b64`): Staged `seq_len: 1024 -> 2048` (`mb=16 -> 8`) + YaRN frequency scaling (`apply_yarn(1024, 2048)` + `attn_scale *= 1.1386`) at step 650 -> **`4.1474`** (`-0.0290` vs `s2_01`, train/val gap collapsed from `+0.153 -> +0.047`!).
+- **`s2_03_prefix_vegate`**: Installed `tiktoken`, fused GPT-2 Prefix Token Auxiliary Loss (`50,000/50,304` valid entries, `0.25 -> 0.0` over first 60% steps, zero extra `lm_head` GEMM, grad-checked `loss_diff=0.0`) inside `_softcap_ce_kernel` (`USE_AUX=False` strictly in eval) + per-head `ve_gate` (`2*sigmoid(Linear(12, H))`) + pre-warmed `(8, 2048)` graph -> **`4.1361`** (`1522.79s`, `25,822 tok/s`, **`-0.0113` more, `-0.0793` below `w3_00` `4.2154` at identical `39.32M` tokens**, `9.55 GiB`).
