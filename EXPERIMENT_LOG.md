@@ -70,3 +70,14 @@
 - **`w3_02_ngram131k`**: Compact FP32 131K Bigram+Trigram hash table gave only `-0.0018` at step 700 (`4.6207` vs `4.6225`) while costing `-4% tok/s` (`27,913` vs `29,086 tok/s`). Aborted & reverted.
 - **`w3_03_twinrail_lr`**: Testing hot LR (`0.032/0.45/0.006`) at 16K collapsed to uniform `10.8259` at step 250–300. Aborted & reverted.
 - **`w3_03b_twinrail_tier2`**: Twin-Rail ANVIL momentum (`fast=0.85, slow=0.98`, blend `0.4385` after 45% steps) at proven stable LR (`0.025/0.30/0.004/0.02`), 1350 steps = `53.07M` tok: **`1792.35s` (`29.87m`, `29,608 tok/s`, `9.55 GiB`) -> `val_loss = 4.1025`** (`-0.1129` lower val_loss than `w3_00` in the exact same 30 minutes!).
+
+### Tier 3 — Official Hero Run (`a189ac7`, Official `10,485,760`-Token FineWeb Validation)
+- **`tier3_hero_v1`** (`236c701`): Hit `4.8711` at step 1500 (`29.49M` tok), then NaN'd around step 1600 (unclipped peak AdamW LR). Aborted at 30-min check-in.
+- **Stability Fix (`a189ac7`)**: Added `clip_grad_norm_(1.0)`, `32k_65k_131k` gentle `^0.35` LR scaling (`0.025/0.22/0.004/0.012`), `adam_wd=0.01` on `embed`/`lm_head`, `eps=1e-8`, and `NaN` fail-fast guard.
+- **`tier3_hero_v2`** (`a189ac7`, 4500 steps = **`361,267,200` unique single-epoch FineWeb tokens** across 8 shards `fineweb_train_000001..000008.bin`, evaluated on the exact official **`10,485,760` tokens** of `fineweb_val_000000.bin`, `val_seq_len=2048`, `USE_MTP=False`):
+  - Step 1125 (`36.86M` tok, `1277.9s`): `val_loss = 4.8127`
+  - Step 2250 (`110.59M` tok, `3721.5s`): `val_loss = 4.4798`
+  - Step 3375 (`213.81M` tok, `7091.6s`): `val_loss = 4.0887`
+  - **Step 4500 (`361.27M` tok, `11839.32s` = `3.29h`)**: **`final_val_loss = 3.8183`** (`last_train_loss = 3.7028`)
+  - **Throughput**: **`30,514 tok/s`** (**+55.8%** over v0 `19,581 tok/s`!), `peak_mem_gib = 9.55 GiB` / 31.04 GiB, `compile_warmup_s = 3.47s`, `val_time_s = 407.65s` (4 official 10.49M-tok evals), `total_wall_s = 12250.49s` (`3h 24m 10s`).
+  - **Log**: `logs/tier3_hero_v2.log` (preserved locally, gitignored).
