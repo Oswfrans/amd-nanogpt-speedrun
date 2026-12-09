@@ -435,9 +435,12 @@ class GPT(nn.Module):
 
         # FP32 master weights for AdamW-updated embeddings & lm_head (prevents BF16 ULP swamping)
         self.embed = nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32)
+        nn.init.normal_(self.embed.weight, mean=0.0, std=0.005)
         self.value_embeds = nn.ModuleList([
             nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32) for _ in range(3)
         ])
+        for ve in self.value_embeds:
+            nn.init.normal_(ve.weight, mean=0.0, std=0.01)
         # Value embeds on early (0, 1, 2) and late (7, 9) attention layers
         self.ve_layer_map = {0: 0, 1: 1, 2: 2, 7: 1, 9: 2}
 
@@ -475,7 +478,8 @@ class GPT(nn.Module):
             )
             for i in range(cfg.num_layers)
         ])
-        self.lm_head = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.model_dim, dtype=torch.float32))
+        self.lm_head = nn.Parameter(torch.empty(cfg.vocab_size, cfg.model_dim, dtype=torch.float32))
+        nn.init.normal_(self.lm_head, mean=0.0, std=0.005)
 
         # Per-layer learnable scalars (fp32); U-Net skips connect encoder (0,1,2,3) -> decoder (6,7,8,9)
         self.resid_lambdas = nn.Parameter(torch.ones(cfg.num_layers, dtype=torch.float32))
@@ -503,8 +507,8 @@ class GPT(nn.Module):
             + self.ngram_embed(tri_id).bfloat16() * self.ngram_sign_pool[tri_sign]
         )
 
-    def forward_trunk(self, idx: Tensor) -> Tensor:
-        x = self.embed(idx).bfloat16()
+    def forward_trunk(self, idx: Tensor, embed_w: Tensor) -> Tensor:
+        x = F.embedding(idx, embed_w.bfloat16())
         # Smear: 1-token lookback before initial RMSNorm
         gate = torch.sigmoid(self.smear_gate(x[:, 1:, :12].float())).to(x.dtype)
         x = torch.cat([x[:, :1], x[:, 1:] + self.smear_lambda.to(x.dtype) * gate * x[:, :-1]], dim=1)
@@ -654,13 +658,13 @@ def get_lr_mul(step: int, total_steps: int, cooldown_frac: float = 0.4) -> float
 
 
 @torch.no_grad()
-def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_size: int) -> float:
+def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_size: int, embed_w: Tensor) -> float:
     model.eval()
     loss_sum = torch.zeros((), device=val_loader.device, dtype=torch.float32)
     w_bf16 = model.lm_head.bfloat16()
     total_tokens = 0
     for x, y in val_loader:
-        h = trunk_fn(x)
+        h = trunk_fn(x, embed_w)
         h_flat = h.reshape(-1, h.size(-1))
         y_flat = y.reshape(-1)
         N = h_flat.size(0)
@@ -688,11 +692,13 @@ def parse_args():
     p.add_argument("--ngram-vocab", type=int, default=0)
     p.add_argument("--ngram-lr", type=float, default=0.25)
     p.add_argument("--ngram-wd", type=float, default=0.05)
-    p.add_argument("--muon-lr", type=float, default=0.035)
+    p.add_argument("--muon-lr", type=float, default=0.032)
     p.add_argument("--muon-wd", type=float, default=0.5)
-    p.add_argument("--adam-embed-lr", type=float, default=0.42)
-    p.add_argument("--adam-head-lr", type=float, default=0.0056)
-    p.add_argument("--adam-scalar-lr", type=float, default=0.028)
+    p.add_argument("--adam-embed-lr", type=float, default=0.012)
+    p.add_argument("--adam-ve-lr", type=float, default=0.05)
+    p.add_argument("--adam-head-lr", type=float, default=0.012)
+    p.add_argument("--adam-scalar-lr", type=float, default=0.015)
+    p.add_argument("--untie-frac", type=float, default=0.70, help="Fraction of steps to keep embed tied to lm_head (0 = untied from start)")
     p.add_argument("--adam-mode", type=str, default="fused", choices=["default", "foreach", "fused"])
     p.add_argument("--batched-muon", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
@@ -743,7 +749,8 @@ def main():
 
     muon_proj_params = [p for n, p in model.named_parameters() if "blocks." in n and n.endswith("mlp.proj_w")]
     muon_other_params = [p for n, p in model.named_parameters() if "blocks." in n and p.ndim == 2 and not n.endswith("mlp.proj_w")]
-    embed_params = [model.embed.weight] + [ve.weight for ve in model.value_embeds]
+    embed_params = [model.embed.weight]
+    ve_params = [ve.weight for ve in model.value_embeds]
     head_params = [model.lm_head]
     xsa_params = [p for n, p in model.named_parameters() if n.endswith("xsa_alpha")]
     scalar_params = [
@@ -754,28 +761,32 @@ def main():
     if model.ngram_embed is not None:
         ngram_params.append(model.ngram_embed.weight)
         scalar_params.append(model.ngram_lambdas)
-    assert len(muon_proj_params) + len(muon_other_params) + len(embed_params) + len(head_params) + len(scalar_params) + len(ngram_params) == len(list(model.parameters()))
+    assert len(muon_proj_params) + len(muon_other_params) + len(embed_params) + len(ve_params) + len(head_params) + len(scalar_params) + len(ngram_params) == len(list(model.parameters()))
 
     opt_muon = Muon([
         {"params": muon_other_params, "lr": args.muon_lr},
         {"params": muon_proj_params, "lr": args.muon_lr * 2.0},
     ], lr=args.muon_lr, momentum=0.95, nesterov=True, weight_decay=args.muon_wd, batched=args.batched_muon)
-    adam_kwargs = dict(betas=(0.8, 0.95), eps=1e-8, weight_decay=0.0)
+    adam_common = dict(eps=1e-8)
     if args.adam_mode == "fused":
-        adam_kwargs["fused"] = True
+        adam_common["fused"] = True
     elif args.adam_mode == "foreach":
-        adam_kwargs["foreach"] = True
-        adam_kwargs["fused"] = False
+        adam_common["foreach"] = True
+        adam_common["fused"] = False
     else:
-        adam_kwargs["foreach"] = False
-        adam_kwargs["fused"] = False
+        adam_common["foreach"] = False
+        adam_common["fused"] = False
 
-    opt_adam = torch.optim.AdamW([
+    opt_adam_emb = torch.optim.AdamW([
         {"params": embed_params, "lr": args.adam_embed_lr, "weight_decay": args.adam_wd},
         {"params": head_params, "lr": args.adam_head_lr, "weight_decay": args.adam_wd},
+        {"params": ve_params, "lr": args.adam_ve_lr, "weight_decay": args.adam_wd},
+    ], betas=(0.5, 0.95), **adam_common)
+    opt_adam_scalar = torch.optim.AdamW([
         {"params": scalar_params, "lr": args.adam_scalar_lr, "weight_decay": 0.0},
-    ], **adam_kwargs)
-    optimizers = [opt_muon, opt_adam]
+    ], betas=(0.8, 0.95), **adam_common)
+    adam_clip_params = embed_params + ve_params + head_params + scalar_params
+    optimizers = [opt_muon, opt_adam_emb, opt_adam_scalar]
     if ngram_params:
         ngram_kwargs = dict(betas=(0.5, 0.95), eps=1e-10, weight_decay=args.ngram_wd)
         if args.adam_mode == "fused":
@@ -808,7 +819,7 @@ def main():
         init_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
         for _ in range(args.warmup_steps):
             wx, wy = train_loader.next_batch()
-            h = trunk_fn(wx)
+            h = trunk_fn(wx, model.lm_head if args.untie_frac > 0.0 else model.embed.weight)
             if args.mtp:
                 wy1 = F.pad(wy[:, 1:], (0, 1), value=-1).reshape(-1)
                 wy2 = F.pad(wy[:, 2:], (0, 2), value=-1).reshape(-1)
@@ -827,7 +838,7 @@ def main():
         if args.val_seq_len != args.seq_len or args.val_batch != args.micro_batch:
             with torch.no_grad():
                 vx, vy = next(iter(val_loader))
-                vh = trunk_fn(vx)
+                vh = trunk_fn(vx, model.lm_head if args.untie_frac > 0.0 else model.embed.weight)
                 _ = _softcap_ce_chunk_fwd(
                     vh.reshape(-1, vh.size(-1))[: cfg.ce_chunk_size],
                     model.lm_head.bfloat16(),
@@ -862,8 +873,24 @@ def main():
     ema_start_step = int(args.steps * args.ema_start_frac)
     ema_count = 0
     tokens_seen = 0
+    untie_step = int(args.steps * args.untie_frac)
+    is_tied = untie_step > 0
 
     for step in range(args.steps):
+        if is_tied and step >= untie_step:
+            with torch.no_grad():
+                model.embed.weight.copy_(model.lm_head)
+                if model.lm_head in opt_adam_emb.state:
+                    opt_adam_emb.state[model.embed.weight] = {
+                        k: v.clone() if torch.is_tensor(v) else v
+                        for k, v in opt_adam_emb.state[model.lm_head].items()
+                    }
+                if ema_state is not None and "lm_head" in ema_state:
+                    ema_state["embed.weight"].copy_(ema_state["lm_head"])
+            is_tied = False
+            print(f"  [untie @ step {step}] Untied embed from lm_head (copied weights & Adam state)")
+        cur_embed_w = model.lm_head if is_tied else model.embed.weight
+
         prog = step / max(args.steps, 1)
         if args.batch_schedule == "16k_32k_65k":
             if prog < 0.30:
@@ -915,7 +942,7 @@ def main():
         loss_accum_gpu = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(cur_ga):
             x, y = train_loader.next_batch()
-            h = trunk_fn(x)
+            h = trunk_fn(x, cur_embed_w)
             if args.mtp and (w1_mtp > 0.0 or w2_mtp > 0.0):
                 y1 = F.pad(y[:, 1:], (0, 1), value=-1).reshape(-1)
                 y2 = F.pad(y[:, 2:], (0, 2), value=-1).reshape(-1)
@@ -930,8 +957,9 @@ def main():
             (loss * cur_inv_ga).backward()
             loss_accum_gpu.add_(loss.detach())
 
+        # AdamW-only gradient norm clipping so Muon/ANVIL runs unchoked
         if args.grad_clip > 0.0:
-            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            torch.nn.utils.clip_grad_norm_(adam_clip_params, args.grad_clip)
         for opt in optimizers:
             opt.step()
         model.zero_grad(set_to_none=True)
@@ -967,7 +995,7 @@ def main():
                       f"{ms_per_step:7.1f} ms/step | {tok_per_s:8,.0f} tok/s")
             if is_val:
                 t_val0 = time.perf_counter()
-                vl = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
+                vl = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size, cur_embed_w)
                 torch.cuda.synchronize()
                 val_dt = time.perf_counter() - t_val0
                 total_val_time_s += val_dt
@@ -996,8 +1024,9 @@ def main():
                         if norm_after > 0:
                             blended.mul_(norm_before / norm_after)
                     p.copy_(blended.to(p.dtype))
+        final_embed_w = model.lm_head if is_tied else model.embed.weight
         t_val0 = time.perf_counter()
-        final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
+        final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size, final_embed_w)
         torch.cuda.synchronize()
         total_val_time_s += time.perf_counter() - t_val0
 
