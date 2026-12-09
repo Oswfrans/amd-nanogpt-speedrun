@@ -177,16 +177,20 @@ class HalfTruncateRoPE(nn.Module):
 
 
 class CausalSelfAttention(nn.Module):
-    def __init__(self, dim: int, num_heads: int, head_dim: int, has_ve: bool):
+    def __init__(self, dim: int, num_heads: int, head_dim: int, has_ve: bool,
+                 has_xsa: bool = False, key_offset: bool = False):
         super().__init__()
         self.num_heads = num_heads
         self.head_dim = head_dim
         self.hdim = num_heads * head_dim
         self.has_ve = has_ve
+        self.has_xsa = has_xsa
+        self.key_offset = key_offset
         std = 0.5 * (dim ** -0.5)
         bound = (3 ** 0.5) * std
         self.qkv_w = nn.Parameter(torch.empty(3 * self.hdim, dim, dtype=torch.bfloat16).uniform_(-bound, bound))
         self.o_w = nn.Parameter(torch.zeros(dim, self.hdim, dtype=torch.bfloat16))
+        self.xsa_alpha = nn.Parameter(torch.zeros(num_heads, dtype=torch.float32)) if has_xsa else None
         self.attn_scale = 0.12
 
     def forward(self, x: Tensor, rope: HalfTruncateRoPE, ve: Tensor | None, ve_lambdas: Tensor | None) -> Tensor:
@@ -197,12 +201,24 @@ class CausalSelfAttention(nn.Module):
             v = ve_lambdas[0].to(v.dtype) * v + ve_lambdas[1].to(v.dtype) * ve.view(B, T, self.num_heads, self.head_dim)
         q = norm(q).transpose(1, 2)
         k = norm(k).transpose(1, 2)
+        v_bthd = v
         v = v.transpose(1, 2).contiguous()
         q = rope(q).contiguous()
-        k = rope(k).contiguous()
+        k = rope(k)
+        if self.key_offset:
+            # Shift stationary half (dims 64..128) by 1 token backward
+            k_rot = k[..., :64]
+            k_stat = k[..., 64:]
+            k_stat_shifted = torch.cat([k_stat[:, :, :1, :], k_stat[:, :, :-1, :]], dim=2)
+            k = torch.cat([k_rot, k_stat_shifted], dim=-1)
+        k = k.contiguous()
         y = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.attn_scale)
-        y = y.transpose(1, 2).contiguous().view(B, T, self.hdim)
-        return F.linear(y, self.o_w)
+        y = y.transpose(1, 2).contiguous()  # [B, T, H, D]
+        if self.xsa_alpha is not None:
+            dot = (y * v_bthd).sum(dim=-1, keepdim=True)
+            denom = v_bthd.square().sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            y = y - torch.tanh(self.xsa_alpha).view(1, 1, self.num_heads, 1).to(y.dtype) * (dot / denom) * v_bthd
+        return F.linear(y.view(B, T, self.hdim), self.o_w)
 
 
 class MLP(nn.Module):
@@ -220,13 +236,15 @@ class MLP(nn.Module):
 
 
 class Block(nn.Module):
-    def __init__(self, dim: int, num_heads: int, head_dim: int, mlp_dim: int, has_ve: bool):
+    def __init__(self, dim: int, num_heads: int, head_dim: int, mlp_dim: int,
+                 has_attn: bool = True, has_ve: bool = False, has_xsa: bool = False, key_offset: bool = False):
         super().__init__()
-        self.attn = CausalSelfAttention(dim, num_heads, head_dim, has_ve)
+        self.attn = CausalSelfAttention(dim, num_heads, head_dim, has_ve, has_xsa=has_xsa, key_offset=key_offset) if has_attn else None
         self.mlp = MLP(dim, mlp_dim)
 
     def forward(self, x: Tensor, rope: HalfTruncateRoPE, ve: Tensor | None, ve_lambdas: Tensor | None) -> Tensor:
-        x = x + self.attn(norm(x), rope, ve, ve_lambdas)
+        if self.attn is not None:
+            x = x + self.attn(norm(x), rope, ve, ve_lambdas)
         x = x + self.mlp(norm(x))
         return x
 
@@ -243,12 +261,13 @@ def _softcap_ce_kernel(
     COMPUTE_GRAD: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Wave32-tuned Triton fused tanh-softcap + cross-entropy (in-place BF16 grad)."""
+    """Wave32-tuned Triton fused asymmetric-sigmoid softcap 23*sigmoid((x+5)/7.5) + CE."""
     row = tl.program_id(0).to(tl.int64)
     row_ptr = raw_ptr + row * stride_row
     target = tl.load(targets_ptr + row)
     valid = (target >= 0) & (target < V)
-    inv_sc = 1.0 / softcap
+    inv_75 = 1.0 / 7.5
+    dscale = softcap * inv_75
 
     # Pass 1: online logsumexp in FP32 without materializing [C, V] FP32 logits
     m = -float("inf")
@@ -257,8 +276,8 @@ def _softcap_ce_kernel(
         offs = col + tl.arange(0, BLOCK_V)
         mask = offs < V
         r = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-        th = 2.0 * tl.sigmoid(2.0 * (r * inv_sc)) - 1.0
-        logits = softcap * th
+        sig = tl.sigmoid((r + 5.0) * inv_75)
+        logits = softcap * sig
         logits = tl.where(mask, logits, -float("inf"))
         m_blk = tl.max(logits, axis=0)
         m_new = tl.maximum(m, m_blk)
@@ -268,22 +287,22 @@ def _softcap_ce_kernel(
 
     safe_t = tl.where(valid, target, 0)
     r_t = tl.load(row_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
-    th_t = 2.0 * tl.sigmoid(2.0 * (r_t * inv_sc)) - 1.0
-    loss_val = tl.where(valid, lse - softcap * th_t, 0.0)
+    sig_t = tl.sigmoid((r_t + 5.0) * inv_75)
+    loss_val = tl.where(valid, lse - softcap * sig_t, 0.0)
     tl.store(losses_ptr + row, loss_val)
 
     # Pass 2: overwrite raw in-place with BF16 d(loss)/d(raw)
     if COMPUTE_GRAD:
-        row_scale = tl.where(valid, inv_n, 0.0)
+        row_scale = tl.where(valid, inv_n * dscale, 0.0)
         for col in range(0, V, BLOCK_V):
             offs = col + tl.arange(0, BLOCK_V)
             mask = offs < V
             r = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-            th = 2.0 * tl.sigmoid(2.0 * (r * inv_sc)) - 1.0
-            logits = softcap * th
+            sig = tl.sigmoid((r + 5.0) * inv_75)
+            logits = softcap * sig
             prob = tl.exp(logits - lse)
             prob = tl.where(valid & (offs == target), prob - 1.0, prob)
-            draw = prob * (1.0 - th * th) * row_scale
+            draw = prob * sig * (1.0 - sig) * row_scale
             tl.store(row_ptr + offs, draw.to(tl.bfloat16), mask=mask)
 
 
@@ -358,7 +377,7 @@ class GPTConfig:
     model_dim: int = 768
     mlp_dim: int = 3072
     max_seq_len: int = 2048
-    softcap: float = 30.0
+    softcap: float = 23.0
     ce_chunk_size: int = 4096
     ngram_vocab_size: int = 524288
     ngram_sign_pool_rows: int = 8192
@@ -379,6 +398,11 @@ class GPT(nn.Module):
         ])
         self.ve_layer_map = {0: 0, 1: 1, 2: 2, cfg.num_layers - 3: 0, cfg.num_layers - 2: 1, cfg.num_layers - 1: 2}
 
+        # Smear (1-token lookback gate)
+        self.smear_gate = nn.Linear(12, 1, bias=False, dtype=torch.float32)
+        nn.init.zeros_(self.smear_gate.weight)
+        self.smear_lambda = nn.Parameter(torch.zeros(1, dtype=torch.float32))
+
         # Single-GPU Bigram + Trigram hash table + sign trick (optional, default 0 for Tier 1)
         self.ngram_layers = {0, 1, 4, 5, 9}
         if cfg.ngram_vocab_size > 0:
@@ -394,16 +418,25 @@ class GPT(nn.Module):
             self.ngram_lambdas = None
 
         self.rope = HalfTruncateRoPE(cfg.head_dim, cfg.max_seq_len)
+        # Drop layer 6 attention; gated XSA on (1, 3); partial key offset on odd attn layers
+        self.xsa_layers = {1, 3}
+        self.drop_attn_layers = {6}
         self.blocks = nn.ModuleList([
-            Block(cfg.model_dim, cfg.num_heads, cfg.head_dim, cfg.mlp_dim, has_ve=(i in self.ve_layer_map))
+            Block(
+                cfg.model_dim, cfg.num_heads, cfg.head_dim, cfg.mlp_dim,
+                has_attn=(i not in self.drop_attn_layers),
+                has_ve=(i in self.ve_layer_map),
+                has_xsa=(i in self.xsa_layers),
+                key_offset=(i % 2 == 1 and i not in self.drop_attn_layers),
+            )
             for i in range(cfg.num_layers)
         ])
         self.lm_head = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.model_dim, dtype=torch.float32))
 
-        # Per-layer learnable scalars (fp32)
+        # Per-layer learnable scalars (fp32); U-Net skips connect encoder 0..4 -> decoder 7..11 (no self-skip at layer 6)
         self.resid_lambdas = nn.Parameter(torch.ones(cfg.num_layers, dtype=torch.float32))
         self.x0_lambdas = nn.Parameter(torch.full((cfg.num_layers,), 0.1, dtype=torch.float32))
-        self.skip_weights = nn.Parameter(torch.ones(self.num_decoder_layers, dtype=torch.float32))
+        self.skip_weights = nn.Parameter(torch.ones(self.num_decoder_layers - 1, dtype=torch.float32))
         self.ve_lambdas = nn.Parameter(torch.full((cfg.num_layers, 2), 0.5, dtype=torch.float32))
 
     def _compute_ngram(self, idx: Tensor) -> Tensor | None:
@@ -427,7 +460,11 @@ class GPT(nn.Module):
         )
 
     def forward_trunk(self, idx: Tensor) -> Tensor:
-        x = norm(self.embed(idx).bfloat16())
+        x = self.embed(idx).bfloat16()
+        # Smear: 1-token lookback before initial RMSNorm
+        gate = torch.sigmoid(self.smear_gate(x[:, 1:, :12].float())).to(x.dtype)
+        x = torch.cat([x[:, :1], x[:, 1:] + self.smear_lambda.to(x.dtype) * gate * x[:, :-1]], dim=1)
+        x = norm(x)
         x0 = x
         x_ngram = self._compute_ngram(idx)
         ve_list = [ve(idx).bfloat16() for ve in self.value_embeds]
@@ -440,11 +477,13 @@ class GPT(nn.Module):
             ve = ve_list[self.ve_layer_map[i]] if i in self.ve_layer_map else None
             vl = self.ve_lambdas[i] if i in self.ve_layer_map else None
             x = self.blocks[i](x, self.rope, ve, vl)
-            skip_connections.append(x)
+            if i < self.num_encoder_layers - 1:
+                skip_connections.append(x)
 
         for i in range(self.num_encoder_layers, self.cfg.num_layers):
             dec_idx = i - self.num_encoder_layers
-            x = x + self.skip_weights[dec_idx].to(x.dtype) * skip_connections.pop()
+            if dec_idx > 0:
+                x = x + self.skip_weights[dec_idx - 1].to(x.dtype) * skip_connections.pop()
             x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
             if x_ngram is not None and i in self.ngram_layers:
                 x = x + self.ngram_lambdas[i].to(x.dtype) * x_ngram
@@ -653,7 +692,11 @@ def main():
     muon_other_params = [p for n, p in model.named_parameters() if "blocks." in n and p.ndim == 2 and not n.endswith("mlp.proj_w")]
     embed_params = [model.embed.weight] + [ve.weight for ve in model.value_embeds]
     head_params = [model.lm_head]
-    scalar_params = [model.resid_lambdas, model.x0_lambdas, model.skip_weights, model.ve_lambdas]
+    xsa_params = [p for n, p in model.named_parameters() if n.endswith("xsa_alpha")]
+    scalar_params = [
+        model.resid_lambdas, model.x0_lambdas, model.skip_weights, model.ve_lambdas,
+        model.smear_gate.weight, model.smear_lambda, *xsa_params,
+    ]
     ngram_params = []
     if model.ngram_embed is not None:
         ngram_params.append(model.ngram_embed.weight)
