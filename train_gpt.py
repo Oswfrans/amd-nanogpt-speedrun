@@ -69,6 +69,8 @@ class BOSAlignedDataLoader:
             for _ in range(self.ring_size)
         ]
         self.pinned_nps = [buf.numpy() for buf in self.pinned_bufs]
+        self.slot_events = [torch.cuda.Event() for _ in range(self.ring_size)]
+        self.slot_used = [False] * self.ring_size
         self._load_shard(self.files[self.file_idx])
 
     def _load_shard(self, path: Path):
@@ -90,6 +92,8 @@ class BOSAlignedDataLoader:
         n_bos = len(self.bos_idx)
         slot = self.ring_idx
         self.ring_idx = (slot + 1) % self.ring_size
+        if self.slot_used[slot]:
+            self.slot_events[slot].synchronize()
         out_np = self.pinned_nps[slot]
         for b in range(B):
             cur_len = 0
@@ -105,6 +109,8 @@ class BOSAlignedDataLoader:
                 out_np[b, cur_len : cur_len + take] = self.tokens_np[start : start + take]
                 cur_len += take
         gpu_buf = self.pinned_bufs[slot].to(self.device, non_blocking=True)
+        self.slot_events[slot].record()
+        self.slot_used[slot] = True
         inputs = gpu_buf[:, :-1].to(dtype=torch.int32)
         targets = gpu_buf[:, 1:].to(dtype=torch.int64)
         return inputs, targets
@@ -238,9 +244,10 @@ def _softcap_ce_kernel(
     BLOCK_V: tl.constexpr,
 ):
     """Wave32-tuned Triton fused tanh-softcap + cross-entropy (in-place BF16 grad)."""
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     row_ptr = raw_ptr + row * stride_row
     target = tl.load(targets_ptr + row)
+    valid = (target >= 0) & (target < V)
     inv_sc = 1.0 / softcap
 
     # Pass 1: online logsumexp in FP32 without materializing [C, V] FP32 logits
@@ -259,12 +266,15 @@ def _softcap_ce_kernel(
         m = m_new
     lse = m + tl.log(s)
 
-    r_t = tl.load(row_ptr + target).to(tl.float32)
+    safe_t = tl.where(valid, target, 0)
+    r_t = tl.load(row_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
     th_t = 2.0 * tl.sigmoid(2.0 * (r_t * inv_sc)) - 1.0
-    tl.store(losses_ptr + row, lse - softcap * th_t)
+    loss_val = tl.where(valid, lse - softcap * th_t, 0.0)
+    tl.store(losses_ptr + row, loss_val)
 
     # Pass 2: overwrite raw in-place with BF16 d(loss)/d(raw)
     if COMPUTE_GRAD:
+        row_scale = tl.where(valid, inv_n, 0.0)
         for col in range(0, V, BLOCK_V):
             offs = col + tl.arange(0, BLOCK_V)
             mask = offs < V
@@ -272,8 +282,8 @@ def _softcap_ce_kernel(
             th = 2.0 * tl.sigmoid(2.0 * (r * inv_sc)) - 1.0
             logits = softcap * th
             prob = tl.exp(logits - lse)
-            prob = tl.where(offs == target, prob - 1.0, prob)
-            draw = prob * (1.0 - th * th) * inv_n
+            prob = tl.where(valid & (offs == target), prob - 1.0, prob)
+            draw = prob * (1.0 - th * th) * row_scale
             tl.store(row_ptr + offs, draw.to(tl.bfloat16), mask=mask)
 
 
@@ -314,29 +324,29 @@ class ChunkedSoftcapLinearCE(torch.autograd.Function):
         N = x.size(0)
         inv_n = 1.0 / N
         loss_sum = x.new_zeros((), dtype=torch.float32)
+        w_bf16 = weight.bfloat16() if weight.dtype != torch.bfloat16 else weight
         if ctx.needs_input_grad[0] or ctx.needs_input_grad[1]:
             dx = torch.empty_like(x)
             dw = torch.zeros_like(weight, dtype=torch.float32)
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
                 loss_c, dx_c, dw_c = _softcap_ce_chunk_fwd_bwd(
-                    x[start:end], weight, targets[start:end], softcap, inv_n
+                    x[start:end], w_bf16, targets[start:end], softcap, inv_n
                 )
                 loss_sum = loss_sum + loss_c
                 dx[start:end] = dx_c
                 dw.add_(dw_c)
-            ctx.save_for_backward(dx, dw.to(weight.dtype))
+            ctx.save_for_backward(dx, dw if weight.dtype == torch.float32 else dw.to(weight.dtype))
         else:
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
-                loss_sum = loss_sum + _softcap_ce_chunk_fwd(x[start:end], weight, targets[start:end], softcap)
+                loss_sum = loss_sum + _softcap_ce_chunk_fwd(x[start:end], w_bf16, targets[start:end], softcap)
         return loss_sum * inv_n
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):
         dx, dw = ctx.saved_tensors
-        g = grad_output.to(dx.dtype)
-        return dx * g, dw * g, None, None, None
+        return dx * grad_output.to(dx.dtype), dw * grad_output.to(dw.dtype), None, None, None
 
 
 @dataclass
@@ -349,7 +359,9 @@ class GPTConfig:
     mlp_dim: int = 3072
     max_seq_len: int = 2048
     softcap: float = 30.0
-    ce_chunk_size: int = 2048
+    ce_chunk_size: int = 4096
+    ngram_vocab_size: int = 524288
+    ngram_sign_pool_rows: int = 8192
 
 
 class GPT(nn.Module):
@@ -360,18 +372,33 @@ class GPT(nn.Module):
         self.num_encoder_layers = cfg.num_layers // 2
         self.num_decoder_layers = cfg.num_layers // 2
 
-        self.embed = nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.bfloat16)
+        # FP32 master weights for AdamW-updated embeddings & lm_head (prevents BF16 ULP swamping)
+        self.embed = nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32)
         self.value_embeds = nn.ModuleList([
-            nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.bfloat16) for _ in range(3)
+            nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32) for _ in range(3)
         ])
         self.ve_layer_map = {0: 0, 1: 1, 2: 2, cfg.num_layers - 3: 0, cfg.num_layers - 2: 1, cfg.num_layers - 1: 2}
+
+        # Single-GPU Bigram + Trigram hash table + sign trick (optional, default 0 for Tier 1)
+        self.ngram_layers = {0, 1, 4, 5, 9}
+        if cfg.ngram_vocab_size > 0:
+            assert cfg.ngram_vocab_size % 2 == 0
+            self.ngram_embed = nn.Embedding(cfg.ngram_vocab_size, cfg.model_dim, dtype=torch.bfloat16)
+            nn.init.zeros_(self.ngram_embed.weight)
+            sign_pool = torch.randn(cfg.ngram_sign_pool_rows, cfg.model_dim).sign().bfloat16()
+            sign_pool[sign_pool == 0] = 1.0
+            self.register_buffer("ngram_sign_pool", sign_pool, persistent=False)
+            self.ngram_lambdas = nn.Parameter(torch.full((cfg.num_layers,), 0.05, dtype=torch.float32))
+        else:
+            self.ngram_embed = None
+            self.ngram_lambdas = None
 
         self.rope = HalfTruncateRoPE(cfg.head_dim, cfg.max_seq_len)
         self.blocks = nn.ModuleList([
             Block(cfg.model_dim, cfg.num_heads, cfg.head_dim, cfg.mlp_dim, has_ve=(i in self.ve_layer_map))
             for i in range(cfg.num_layers)
         ])
-        self.lm_head = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.model_dim, dtype=torch.bfloat16))
+        self.lm_head = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.model_dim, dtype=torch.float32))
 
         # Per-layer learnable scalars (fp32)
         self.resid_lambdas = nn.Parameter(torch.ones(cfg.num_layers, dtype=torch.float32))
@@ -379,14 +406,37 @@ class GPT(nn.Module):
         self.skip_weights = nn.Parameter(torch.ones(self.num_decoder_layers, dtype=torch.float32))
         self.ve_lambdas = nn.Parameter(torch.full((cfg.num_layers, 2), 0.5, dtype=torch.float32))
 
+    def _compute_ngram(self, idx: Tensor) -> Tensor | None:
+        if self.ngram_embed is None:
+            return None
+        T = idx.size(1)
+        half = self.cfg.ngram_vocab_size // 2
+        mod = half - 1
+        sign_mask = self.cfg.ngram_sign_pool_rows - 1
+        x0 = idx.to(torch.int64)
+        x1 = F.pad(x0[:, :-1], (1, 0), value=0)
+        x2 = F.pad(x0[:, :-2], (2, 0), value=0)
+        pos = torch.arange(T, device=idx.device, dtype=torch.int64).unsqueeze(0)
+        bi_id = torch.where(pos >= 1, ((36313 * x0) ^ (27191 * x1)) % mod, mod)
+        tri_id = torch.where(pos >= 2, (((17351 * x0) ^ (60961 * x1) ^ (45259 * x2)) % mod) + half, half + mod)
+        bi_sign = ((48271 * x0) ^ (30011 * x1)) & sign_mask
+        tri_sign = ((58699 * x0) ^ (39779 * x1) ^ (26801 * x2)) & sign_mask
+        return (
+            self.ngram_embed(bi_id) * self.ngram_sign_pool[bi_sign]
+            + self.ngram_embed(tri_id) * self.ngram_sign_pool[tri_sign]
+        )
+
     def forward_trunk(self, idx: Tensor) -> Tensor:
-        x = norm(self.embed(idx))
+        x = norm(self.embed(idx).bfloat16())
         x0 = x
-        ve_list = [ve(idx) for ve in self.value_embeds]
+        x_ngram = self._compute_ngram(idx)
+        ve_list = [ve(idx).bfloat16() for ve in self.value_embeds]
         skip_connections: list[Tensor] = []
 
         for i in range(self.num_encoder_layers):
             x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
+            if x_ngram is not None and i in self.ngram_layers:
+                x = x + self.ngram_lambdas[i].to(x.dtype) * x_ngram
             ve = ve_list[self.ve_layer_map[i]] if i in self.ve_layer_map else None
             vl = self.ve_lambdas[i] if i in self.ve_layer_map else None
             x = self.blocks[i](x, self.rope, ve, vl)
@@ -396,6 +446,8 @@ class GPT(nn.Module):
             dec_idx = i - self.num_encoder_layers
             x = x + self.skip_weights[dec_idx].to(x.dtype) * skip_connections.pop()
             x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
+            if x_ngram is not None and i in self.ngram_layers:
+                x = x + self.ngram_lambdas[i].to(x.dtype) * x_ngram
             ve = ve_list[self.ve_layer_map[i]] if i in self.ve_layer_map else None
             vl = self.ve_lambdas[i] if i in self.ve_layer_map else None
             x = self.blocks[i](x, self.rope, ve, vl)
@@ -404,16 +456,27 @@ class GPT(nn.Module):
 
 
 # -----------------------------------------------------------------------------
-# Batched Muon Optimizer (Newton-Schulz 5-step orthogonalization)
+# ANVIL / NorMuon Optimizer (6-step quintic cascade + per-lane equalizer + split Q/K/V)
 
-def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
-    a, b, c = (3.4445, -4.7750, 2.0315)
+ANVIL_MAPS = (
+    (3.923798038567, -6.095026865488, 3.905234618423),
+    (3.278126713798, -3.328923386476, 0.989127286973),
+    (3.505298394150, -5.137358782410, 1.968325560615),
+    (2.815058591845, -3.685181239622, 1.417196497642),
+    (2.245503932403, -2.443826979899, 0.963091710461),
+    (2.256537145403, -2.166840097229, 0.929501253245),
+)
+
+
+def zeropower_via_anvil6(G: Tensor) -> Tensor:
+    """6-step ANVIL quintic spectral whitening cascade in BF16."""
     X = G.bfloat16()
     transposed = G.size(-2) > G.size(-1)
     if transposed:
         X = X.mT
-    X = X / (X.norm(dim=(-2, -1), keepdim=True) + 1e-7)
-    for _ in range(steps):
+    d = X.float().norm(dim=(-2, -1), keepdim=True) * 1.05 + 1e-6
+    X = (X.float() / d).bfloat16()
+    for a, b, c in ANVIL_MAPS:
         A = X @ X.mT
         B = b * A + c * (A @ A)
         X = a * X + B @ X
@@ -423,12 +486,14 @@ def zeropower_via_newtonschulz5(G: Tensor, steps: int = 5) -> Tensor:
 
 
 class Muon(torch.optim.Optimizer):
-    """Muon with shape-batched 3D Newton-Schulz orthogonalization for 2D hidden matrices."""
+    """ANVIL / NorMuon with split Q/K/V, shape-batched 3D cascade, lane equalizer, and cautious WD."""
 
-    def __init__(self, params, lr: float = 0.05, momentum: float = 0.95, nesterov: bool = True,
-                 ns_steps: int = 5, weight_decay: float = 0.0, batched: bool = True):
-        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov, ns_steps=ns_steps,
-                        weight_decay=weight_decay, batched=batched)
+    def __init__(self, params, lr: float = 0.035, momentum: float = 0.95, nesterov: bool = True,
+                 weight_decay: float = 0.0, beta2: float = 0.9, batched: bool = True,
+                 split_qkv: bool = True, normuon: bool = True):
+        defaults = dict(lr=lr, momentum=momentum, nesterov=nesterov,
+                        weight_decay=weight_decay, beta2=beta2, batched=batched,
+                        split_qkv=split_qkv, normuon=normuon)
         super().__init__(params, defaults)
 
     @torch.no_grad()
@@ -437,50 +502,61 @@ class Muon(torch.optim.Optimizer):
             lr = group["lr"]
             momentum = group["momentum"]
             nesterov = group["nesterov"]
-            ns_steps = group["ns_steps"]
             wd = group["weight_decay"]
-            batched = group["batched"]
+            beta2 = group["beta2"]
+            split_qkv = group["split_qkv"]
+            normuon = group["normuon"]
 
-            if not batched:
-                for p in group["params"]:
-                    g = p.grad
-                    if g is None:
-                        continue
-                    state = self.state[p]
-                    if "momentum_buffer" not in state:
-                        state["momentum_buffer"] = torch.zeros_like(g)
-                    buf = state["momentum_buffer"]
-                    buf.lerp_(g, 1.0 - momentum)
-                    g_eff = g.lerp(buf, momentum) if nesterov else buf
-                    update = zeropower_via_newtonschulz5(g_eff, steps=ns_steps)
-                    scale = max(1.0, p.size(-2) / p.size(-1)) ** 0.5
-                    if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(update.to(p.dtype), alpha=-lr * scale)
-                continue
-
-            # Group by matrix shape for 4 batched 3D NS calls instead of 48 2D calls
-            buckets: dict[tuple[int, int], list[tuple[Tensor, Tensor]]] = defaultdict(list)
+            # Collect 2D slices by shape (splitting fused [3*D, D] qkv_w into 3x [D, D])
+            buckets: dict[tuple[int, int], list[tuple[Tensor, Tensor, int, int]]] = defaultdict(list)
             for p in group["params"]:
                 g = p.grad
                 if g is None:
                     continue
                 state = self.state[p]
                 if "momentum_buffer" not in state:
-                    state["momentum_buffer"] = torch.zeros_like(g)
+                    state["momentum_buffer"] = torch.zeros_like(g, dtype=torch.float32)
                 buf = state["momentum_buffer"]
-                buf.lerp_(g, 1.0 - momentum)
-                g_eff = g.lerp(buf, momentum) if nesterov else buf
-                buckets[(p.size(-2), p.size(-1))].append((p, g_eff))
+                g_f = g.float()
+                buf.lerp_(g_f, 1.0 - momentum)
+                g_eff = g_f.lerp(buf, momentum) if nesterov else buf
+
+                if split_qkv and p.size(0) == 3 * p.size(1):
+                    d = p.size(1)
+                    for k in range(3):
+                        buckets[(d, d)].append((p, g_eff[k * d : (k + 1) * d], k * d, (k + 1) * d))
+                else:
+                    buckets[(p.size(0), p.size(1))].append((p, g_eff, 0, p.size(0)))
 
             for (rows, cols), items in buckets.items():
-                stacked = torch.stack([g_eff for _, g_eff in items], dim=0)
-                updates = zeropower_via_newtonschulz5(stacked, steps=ns_steps)
+                stacked = torch.stack([g_slice for _, g_slice, _, _ in items], dim=0)
+                updates = zeropower_via_anvil6(stacked)
                 scale = max(1.0, rows / cols) ** 0.5
-                for idx_i, (p, _) in enumerate(items):
+                red_dim = -1 if rows >= cols else -2
+
+                for idx_i, (p, _, r0, r1) in enumerate(items):
+                    u = updates[idx_i]
+                    if normuon:
+                        key = f"lane_e_{r0}"
+                        state = self.state[p]
+                        lp = u.float().square().mean(dim=red_dim, keepdim=True)
+                        if key not in state:
+                            state[key] = lp.clone()
+                        lane_e = state[key]
+                        pre = (lp.sum(dim=(-2, -1), keepdim=True) * u.size(red_dim)).sqrt()
+                        lane_e.lerp_(lp, 1.0 - beta2)
+                        gain = lane_e.clamp_min(1e-10).rsqrt()
+                        post = (lp * u.size(red_dim) * gain.square()).sum(dim=(-2, -1), keepdim=True).sqrt()
+                        u = (u.float() * (gain * (pre / post.clamp_min(1e-10)))).to(p.dtype)
+                    else:
+                        u = u.to(p.dtype)
+
+                    p_slice = p[r0:r1]
                     if wd > 0.0:
-                        p.mul_(1.0 - lr * wd)
-                    p.add_(updates[idx_i].to(p.dtype), alpha=-lr * scale)
+                        # Cautious weight decay: only decay where update & weight share sign
+                        mask = (u * p_slice) > 0
+                        p_slice.add_(p_slice * mask, alpha=-lr * wd)
+                    p_slice.add_(u, alpha=-lr * scale)
 
 
 # -----------------------------------------------------------------------------
@@ -498,6 +574,7 @@ def get_lr_mul(step: int, total_steps: int, cooldown_frac: float = 0.4) -> float
 def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_size: int) -> float:
     model.eval()
     loss_sum = torch.zeros((), device=val_loader.device, dtype=torch.float32)
+    w_bf16 = model.lm_head.bfloat16()
     total_tokens = 0
     for x, y in val_loader:
         h = trunk_fn(x)
@@ -506,7 +583,7 @@ def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_siz
         N = h_flat.size(0)
         for start in range(0, N, ce_chunk_size):
             end = min(start + ce_chunk_size, N)
-            loss_sum += _softcap_ce_chunk_fwd(h_flat[start:end], model.lm_head, y_flat[start:end], model.cfg.softcap)
+            loss_sum += _softcap_ce_chunk_fwd(h_flat[start:end], w_bf16, y_flat[start:end], model.cfg.softcap)
         total_tokens += N
     model.train()
     return (loss_sum / total_tokens).item()
@@ -515,20 +592,24 @@ def evaluate(model: GPT, trunk_fn, val_loader: SequentialValLoader, ce_chunk_siz
 def parse_args():
     p = argparse.ArgumentParser(description="AMD gfx1151 nanoGPT Speedrun")
     p.add_argument("--data-dir", type=str, default="data/fineweb10B")
-    p.add_argument("--steps", type=int, default=90)
+    p.add_argument("--steps", type=int, default=240)
     p.add_argument("--seq-len", type=int, default=1024)
     p.add_argument("--micro-batch", type=int, default=16)
-    p.add_argument("--grad-accum", type=int, default=8)
+    p.add_argument("--grad-accum", type=int, default=2)
     p.add_argument("--val-tokens", type=int, default=1048576)
     p.add_argument("--val-batch", type=int, default=8)
     p.add_argument("--val-seq-len", type=int, default=2048)
     p.add_argument("--val-every", type=int, default=0, help="0 = only at end")
     p.add_argument("--target-val-loss", type=float, default=0.0, help="Stop early if val_loss <= target")
     p.add_argument("--ce-chunk-size", type=int, default=4096)
-    p.add_argument("--muon-lr", type=float, default=0.05)
-    p.add_argument("--adam-embed-lr", type=float, default=0.6)
-    p.add_argument("--adam-head-lr", type=float, default=0.008)
-    p.add_argument("--adam-scalar-lr", type=float, default=0.04)
+    p.add_argument("--ngram-vocab", type=int, default=0)
+    p.add_argument("--ngram-lr", type=float, default=0.25)
+    p.add_argument("--ngram-wd", type=float, default=0.05)
+    p.add_argument("--muon-lr", type=float, default=0.035)
+    p.add_argument("--muon-wd", type=float, default=0.5)
+    p.add_argument("--adam-embed-lr", type=float, default=0.42)
+    p.add_argument("--adam-head-lr", type=float, default=0.0056)
+    p.add_argument("--adam-scalar-lr", type=float, default=0.028)
     p.add_argument("--adam-mode", type=str, default="fused", choices=["default", "foreach", "fused"])
     p.add_argument("--batched-muon", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--cooldown-frac", type=float, default=0.4)
@@ -561,19 +642,28 @@ def main():
     cfg = GPTConfig(
         max_seq_len=max(args.seq_len, args.val_seq_len),
         ce_chunk_size=args.ce_chunk_size,
+        ngram_vocab_size=args.ngram_vocab,
     )
     model = GPT(cfg).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(f"Model params: {n_params/1e6:.2f}M (layers={cfg.num_layers}, dim={cfg.model_dim}, "
-          f"heads={cfg.num_heads}x{cfg.head_dim}, mlp={cfg.mlp_dim})")
+          f"heads={cfg.num_heads}x{cfg.head_dim}, mlp={cfg.mlp_dim}, ngram={cfg.ngram_vocab_size})")
 
-    muon_params = [p for n, p in model.named_parameters() if "blocks." in n and p.ndim == 2]
+    muon_proj_params = [p for n, p in model.named_parameters() if "blocks." in n and n.endswith("mlp.proj_w")]
+    muon_other_params = [p for n, p in model.named_parameters() if "blocks." in n and p.ndim == 2 and not n.endswith("mlp.proj_w")]
     embed_params = [model.embed.weight] + [ve.weight for ve in model.value_embeds]
     head_params = [model.lm_head]
     scalar_params = [model.resid_lambdas, model.x0_lambdas, model.skip_weights, model.ve_lambdas]
-    assert len(muon_params) + len(embed_params) + len(head_params) + len(scalar_params) == len(list(model.parameters()))
+    ngram_params = []
+    if model.ngram_embed is not None:
+        ngram_params.append(model.ngram_embed.weight)
+        scalar_params.append(model.ngram_lambdas)
+    assert len(muon_proj_params) + len(muon_other_params) + len(embed_params) + len(head_params) + len(scalar_params) + len(ngram_params) == len(list(model.parameters()))
 
-    opt_muon = Muon(muon_params, lr=args.muon_lr, momentum=0.95, nesterov=True, batched=args.batched_muon)
+    opt_muon = Muon([
+        {"params": muon_other_params, "lr": args.muon_lr},
+        {"params": muon_proj_params, "lr": args.muon_lr * 2.0},
+    ], lr=args.muon_lr, momentum=0.95, nesterov=True, weight_decay=args.muon_wd, batched=args.batched_muon)
     adam_kwargs = dict(betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0)
     if args.adam_mode == "fused":
         adam_kwargs["fused"] = True
@@ -590,14 +680,22 @@ def main():
         {"params": scalar_params, "lr": args.adam_scalar_lr},
     ], **adam_kwargs)
     optimizers = [opt_muon, opt_adam]
+    if ngram_params:
+        ngram_kwargs = dict(betas=(0.5, 0.95), eps=1e-10, weight_decay=args.ngram_wd)
+        if args.adam_mode == "fused":
+            ngram_kwargs["fused"] = True
+        opt_ngram = torch.optim.AdamW([{"params": ngram_params, "lr": args.ngram_lr}], **ngram_kwargs)
+        optimizers.append(opt_ngram)
+    else:
+        opt_ngram = None
     for opt in optimizers:
         for g in opt.param_groups:
             g["initial_lr"] = g["lr"]
 
-    global zeropower_via_newtonschulz5
+    global zeropower_via_anvil6
     if args.compile:
         trunk_fn = torch.compile(model.forward_trunk, dynamic=False, mode="default")
-        zeropower_via_newtonschulz5 = torch.compile(zeropower_via_newtonschulz5, dynamic=False, mode="default")
+        zeropower_via_anvil6 = torch.compile(zeropower_via_anvil6, dynamic=False, mode="default")
     else:
         trunk_fn = model.forward_trunk
 
@@ -619,8 +717,8 @@ def main():
                 h.reshape(-1, h.size(-1)), model.lm_head, wy.reshape(-1), cfg.softcap, cfg.ce_chunk_size
             )
             loss.backward()
-            opt_muon.step()
-            opt_adam.step()
+            for opt in optimizers:
+                opt.step()
             model.zero_grad(set_to_none=True)
         if args.val_seq_len != args.seq_len or args.val_batch != args.micro_batch:
             with torch.no_grad():
@@ -628,7 +726,7 @@ def main():
                 vh = trunk_fn(vx)
                 _ = _softcap_ce_chunk_fwd(
                     vh.reshape(-1, vh.size(-1))[: cfg.ce_chunk_size],
-                    model.lm_head,
+                    model.lm_head.bfloat16(),
                     vy.reshape(-1)[: cfg.ce_chunk_size],
                     cfg.softcap,
                 )
@@ -674,8 +772,8 @@ def main():
             (loss * inv_ga).backward()
             loss_accum_gpu.add_(loss.detach())
 
-        opt_muon.step()
-        opt_adam.step()
+        for opt in optimizers:
+            opt.step()
         model.zero_grad(set_to_none=True)
         steps_done = step + 1
 
