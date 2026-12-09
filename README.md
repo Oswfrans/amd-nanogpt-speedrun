@@ -20,7 +20,7 @@ uv pip install --python .venv/bin/python \
   --extra-index-url https://pypi.org/simple \
   --index-strategy unsafe-best-match \
   "torch==2.9.1+rocm7.13.0a20260513" \
-  rocm-sdk-core rocm-sdk-libraries-gfx1151 triton numpy huggingface_hub
+  rocm-sdk-core rocm-sdk-libraries-gfx1151 triton numpy huggingface_hub tiktoken
 
 # 2. Download FineWeb10B GPT-2 shards (val + first 8 train shards)
 mkdir -p data/fineweb10B
@@ -62,8 +62,8 @@ PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
 
 ## Key Optimizations for `gfx1151`
 
-- **Wave32 Triton Fused Softcap + Multi-Token Prediction CE**: Custom `@triton.jit` kernel (`BLOCK_V=4096, num_warps=8, num_stages=1`) computes online FP32 `logsumexp`, asymmetric `23 * sigmoid((x + 5) / 7.5)` logit softcapping, and fused `t+1, t+2, t+3` MTP loss with zero `[C, 50304]` FP32 logit materialization (critical on 214 GB/s unified LPDDR5X).
-- **Record #92 Sparse 10L / 7-Attn Topology**: 10 transformer layers (`model_dim=768, num_heads=6, head_dim=128, mlp_dim=2816`) with attention on 7 layers, ReLU² MLPs, half-truncate RoPE, QK-norm, value embeddings, smear, U-Net skip connections, gated XSA, and partial key offsets.
+- **Wave32 Triton Fused Softcap + MTP + Prefix Token CE**: Custom `@triton.jit` kernel (`BLOCK_V=4096, num_warps=8, num_stages=1`) computes online FP32 `logsumexp`, asymmetric `23 * sigmoid((x + 5) / 7.5)` logit softcapping, and fused `t+1, t+2, t+3` MTP + GPT-2 Prefix Token auxiliary loss with zero `[C, 50304]` FP32 logit materialization (critical on 214 GB/s unified LPDDR5X).
+- **Record #92 Sparse 10L / 7-Attn Topology + Sprint 2 Convergence**: 10 transformer layers (`model_dim=768, num_heads=6, head_dim=128, mlp_dim=2816`) with attention on 7 layers, ReLU² MLPs, half-truncate RoPE + YaRN staged `1024 → 2048` context, QK-norm, per-head `ve_gate` value embeddings (`std=0.01`), tied-then-untied `embed`/`lm_head`, smear, U-Net skips, gated XSA, and partial key offsets (**Sprint 2 Tier 2 gate: `4.2154 → 4.1361`** at `39.32M` tokens, collapsing the train/val gap from `+0.153 → +0.050`).
 - **Twin-Rail ANVIL6 / NorMuon + Fused AdamW**: Shape-batched 6-step quintic Newton–Schulz orthogonalization with per-lane energy equalization, cautious weight decay, twin-rail momentum (`0.85`/`0.98`), and `AdamW(fused=True)` for embeddings/head/scalars.
 - **AOTriton FlashAttention + Async Ring Loader**: Native `F.scaled_dot_product_attention` over AOTriton (`13.97 ms` fwd+bwd vs `83.90 ms` math SDPA) paired with an event-fenced 64-slot pinned `uint16` ring buffer.
 
