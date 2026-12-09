@@ -600,7 +600,7 @@ class GPT(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
         self.cfg = cfg
-        assert cfg.num_layers == 10, "Sparse #92 topology expects 10 layers (7 attn, 10 MLP)"
+        assert cfg.num_layers in (10, 12), "Supported sparse topologies: 10L (7 attn) or 12L (9 attn)"
 
         # FP32 master weights for AdamW-updated embeddings & lm_head (prevents BF16 ULP swamping)
         self.embed = nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32)
@@ -610,8 +610,21 @@ class GPT(nn.Module):
         ])
         for ve in self.value_embeds:
             nn.init.normal_(ve.weight, mean=0.0, std=0.01)
-        # Value embeds on early (0, 1, 2) and late (7, 9) attention layers
-        self.ve_layer_map = {0: 0, 1: 1, 2: 2, 7: 1, 9: 2}
+
+        if cfg.num_layers == 10:
+            self.ve_layer_map = {0: 0, 1: 1, 2: 2, 7: 1, 9: 2}
+            self.attn_layers = {0, 1, 2, 3, 5, 7, 9}
+            self.key_offset_base = {1, 3, 5, 7, 9}
+            self.enc_skip_end = 4
+            self.dec_skip_start = 6
+            self.num_skips = 4
+        else:  # 12L / 9-attn sparse topology
+            self.ve_layer_map = {0: 0, 1: 1, 2: 2, 9: 0, 10: 1, 11: 2}
+            self.attn_layers = {0, 1, 2, 3, 5, 7, 9, 10, 11}
+            self.key_offset_base = {1, 3, 5, 7, 9, 11}
+            self.enc_skip_end = 5
+            self.dec_skip_start = 7
+            self.num_skips = 5
 
         # Smear (1-token lookback gate)
         self.smear_gate = nn.Linear(12, 1, bias=False, dtype=torch.float32)
@@ -633,11 +646,9 @@ class GPT(nn.Module):
             self.ngram_lambdas = None
 
         self.rope = HalfTruncateRoPE(cfg.head_dim, cfg.max_seq_len * 2)
-        # #92 Sparse topology: 7 attention layers (0,1,2,3,5,7,9), 10 MLPs (0..9, mlp_dim=2816)
-        self.attn_layers = {0, 1, 2, 3, 5, 7, 9}
         self.xsa_layers = {1, 3}
         self.paired_layers = {0, 2, 5} if cfg.paired_heads else set()
-        self.key_offset_layers = {1, 3, 7, 9} | ({5} if not cfg.paired_heads else set())
+        self.key_offset_layers = self.key_offset_base - self.paired_layers
         self.blocks = nn.ModuleList([
             Block(
                 cfg.model_dim, cfg.num_heads, cfg.head_dim, cfg.mlp_dim,
@@ -652,10 +663,10 @@ class GPT(nn.Module):
         self.lm_head = nn.Parameter(torch.empty(cfg.vocab_size, cfg.model_dim, dtype=torch.float32))
         nn.init.normal_(self.lm_head, mean=0.0, std=0.005)
 
-        # Per-layer learnable scalars (fp32); U-Net skips connect encoder (0,1,2,3) -> decoder (6,7,8,9)
+        # Per-layer learnable scalars (fp32)
         self.resid_lambdas = nn.Parameter(torch.ones(cfg.num_layers, dtype=torch.float32))
         self.x0_lambdas = nn.Parameter(torch.full((cfg.num_layers,), 0.1, dtype=torch.float32))
-        self.skip_weights = nn.Parameter(torch.ones(4, dtype=torch.float32))
+        self.skip_weights = nn.Parameter(torch.ones(self.num_skips, dtype=torch.float32))
         self.ve_lambdas = nn.Parameter(torch.full((cfg.num_layers, 2), 0.5, dtype=torch.float32))
 
     def compute_ngram(self, idx: Tensor) -> Tensor | None:
@@ -689,15 +700,15 @@ class GPT(nn.Module):
         skip_connections: list[Tensor] = []
 
         for i in range(self.cfg.num_layers):
-            if i >= 6:
-                x = x + self.skip_weights[i - 6].to(x.dtype) * skip_connections.pop()
+            if i >= self.dec_skip_start:
+                x = x + self.skip_weights[i - self.dec_skip_start].to(x.dtype) * skip_connections.pop()
             x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
             if x_ngram is not None and i in self.ngram_layers:
                 x = x + self.ngram_lambdas[i].to(x.dtype) * x_ngram
             ve = ve_list[self.ve_layer_map[i]] if i in self.ve_layer_map else None
             vl = self.ve_lambdas[i] if i in self.ve_layer_map else None
             x = self.blocks[i](x, self.rope, ve, vl)
-            if i < 4:
+            if i < self.enc_skip_end:
                 skip_connections.append(x)
 
         return norm(x)
@@ -923,9 +934,13 @@ def parse_args():
     p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ema-start-frac", type=float, default=0.65)
     p.add_argument("--ema-blend", type=float, default=0.55)
+    p.add_argument("--num-layers", type=int, default=10, choices=[10, 12])
+    p.add_argument("--mlp-dim", type=int, default=2816)
     p.add_argument("--batch-schedule", type=str, default="none",
-                   choices=["none", "16k_32k_65k", "16k_32k_65k_131k", "32k_65k_131k"])
+                   choices=["none", "16k_32k_65k", "16k_32k_65k_131k", "32k_65k_131k", "32k_65k"])
     p.add_argument("--seq-schedule", type=str, default="none", choices=["none", "1024_2048"])
+    p.add_argument("--yarn-frac", type=float, default=0.65)
+    p.add_argument("--save-ckpt", type=str, default="", help="Optional path to save periodic/final checkpoint")
     p.add_argument("--twin-rail", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--adam-wd", type=float, default=0.01)
@@ -959,6 +974,8 @@ def main():
     if args.seq_schedule == "1024_2048":
         assert args.micro_batch % 2 == 0, "--seq-schedule 1024_2048 requires even --micro-batch"
     cfg = GPTConfig(
+        num_layers=args.num_layers,
+        mlp_dim=args.mlp_dim,
         max_seq_len=max(args.seq_len * (2 if args.seq_schedule == "1024_2048" else 1), args.val_seq_len),
         ce_chunk_size=args.ce_chunk_size,
         ngram_vocab_size=args.ngram_vocab,
@@ -1116,7 +1133,7 @@ def main():
 
     for step in range(args.steps):
         prog = step / max(args.steps, 1)
-        if args.seq_schedule == "1024_2048" and not yarn_applied and prog >= 0.65:
+        if args.seq_schedule == "1024_2048" and not yarn_applied and prog >= args.yarn_frac:
             torch.cuda.synchronize()
             train_loader.set_shape(args.micro_batch // 2, args.seq_len * 2)
             model.rope.apply_yarn(args.seq_len, args.seq_len * 2)
@@ -1163,6 +1180,11 @@ def main():
                 cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35
             else:
                 cur_ga, batch_lr_mul = 8, 1.62450479  # 4**0.35
+        elif args.batch_schedule == "32k_65k":
+            if prog < 0.35:
+                cur_ga, batch_lr_mul = 2, 1.0
+            else:
+                cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35
         else:
             cur_ga, batch_lr_mul = args.grad_accum, 1.0
         cur_inv_ga = 1.0 / cur_ga
@@ -1267,6 +1289,11 @@ def main():
                 total_val_time_s += val_dt
                 final_val_loss = vl
                 print(f"  [val @ step {steps_done}] val_loss={vl:.4f} | pure_train_time={train_time_s:.2f}s (eval {val_dt:.2f}s)")
+                if args.save_ckpt:
+                    tmp_p = args.save_ckpt + ".tmp"
+                    torch.save({"step": steps_done, "tokens_seen": tokens_seen, "val_loss": vl,
+                                "model": model.state_dict()}, tmp_p)
+                    os.replace(tmp_p, args.save_ckpt)
                 if args.target_val_loss > 0.0 and vl <= args.target_val_loss:
                     print(f"  >>> REACHED TARGET val_loss <= {args.target_val_loss:.4f} at step {steps_done} in {train_time_s:.2f}s!")
                     t_seg_start = time.perf_counter()

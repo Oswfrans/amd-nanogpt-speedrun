@@ -102,3 +102,9 @@
   - **Step 4200 (`337.18M` tok, `11,945.86s` = `3.32h`, `28,226 tok/s`)**: **`final_val_loss = 3.7163` (raw)** | **`final_val_loss_canon = 3.7129`** (`last_train_loss = 3.6121`)
   - **Improvement vs Hero v2 (`3.8183` @ `361.27M` tok)**: **`-0.1020` raw / `-0.1054` canonical** lower official 10.49M-token val loss using **24.1M fewer tokens**!
   - **Resources**: `compile_warmup_s = 6.32s`, `val_time_s = 410.25s`, `total_wall_s = 12,370.57s` (`3h 26m 11s`), `peak_mem_gib = 9.55 GiB` / 31.04 GiB. Log: `logs/tier3_hero_v3.log`.
+
+### Sprint 4 Phase 1 — Pre-Hero v4 Ablations (`a8cc9c0`)
+- Downloaded 6 additional FineWeb train shards (`000011..000016`, 16 shards total in `data/fineweb10B/`).
+- **`s4_01_12L_3072mlp`**: 12L / 9-attn / 3072-MLP was `-25.4%` slower (`21,194` vs `28,426 tok/s`) AND `+0.1056` worse `val_loss` at step 600 (`4.9025` vs `4.7969`). Reverted — confirmed `10L/7-attn/2816-MLP` is strictly optimal for `gfx1151`.
+- **`s4_02_yarn50_lr`**: Earlier YaRN (`0.50`) + hotter LR (`0.036/0.015`) spiked to `train_loss=9.49` at step 700 (`ga=4` jump). Reverted to proven stable Hero v3 LRs (`0.032/0.012`) + `--yarn-frac 0.65`.
+- Added `--batch-schedule 32k_65k` (caps batch at `65K` for 2× more optimizer steps late) and atomic `--save-ckpt` checkpointing for the 8-hour Hero Run v4.
