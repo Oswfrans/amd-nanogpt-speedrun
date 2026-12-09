@@ -18,6 +18,7 @@ os.environ.setdefault("PYTORCH_ALLOC_CONF", "expandable_segments:True")
 import argparse
 import gc
 import glob
+import math
 import time
 from collections import defaultdict
 from dataclasses import dataclass
@@ -698,8 +699,11 @@ def parse_args():
     p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ema-start-frac", type=float, default=0.65)
     p.add_argument("--ema-blend", type=float, default=0.55)
-    p.add_argument("--batch-schedule", type=str, default="none", choices=["none", "16k_32k_65k", "16k_32k_65k_131k"])
+    p.add_argument("--batch-schedule", type=str, default="none",
+                   choices=["none", "16k_32k_65k", "16k_32k_65k_131k", "32k_65k_131k"])
     p.add_argument("--twin-rail", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--grad-clip", type=float, default=1.0)
+    p.add_argument("--adam-wd", type=float, default=0.01)
     p.add_argument("--cooldown-frac", type=float, default=0.45)
     p.add_argument("--warmup-steps", type=int, default=2)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
@@ -756,7 +760,7 @@ def main():
         {"params": muon_other_params, "lr": args.muon_lr},
         {"params": muon_proj_params, "lr": args.muon_lr * 2.0},
     ], lr=args.muon_lr, momentum=0.95, nesterov=True, weight_decay=args.muon_wd, batched=args.batched_muon)
-    adam_kwargs = dict(betas=(0.8, 0.95), eps=1e-10, weight_decay=0.0)
+    adam_kwargs = dict(betas=(0.8, 0.95), eps=1e-8, weight_decay=0.0)
     if args.adam_mode == "fused":
         adam_kwargs["fused"] = True
     elif args.adam_mode == "foreach":
@@ -767,9 +771,9 @@ def main():
         adam_kwargs["fused"] = False
 
     opt_adam = torch.optim.AdamW([
-        {"params": embed_params, "lr": args.adam_embed_lr},
-        {"params": head_params, "lr": args.adam_head_lr},
-        {"params": scalar_params, "lr": args.adam_scalar_lr},
+        {"params": embed_params, "lr": args.adam_embed_lr, "weight_decay": args.adam_wd},
+        {"params": head_params, "lr": args.adam_head_lr, "weight_decay": args.adam_wd},
+        {"params": scalar_params, "lr": args.adam_scalar_lr, "weight_decay": 0.0},
     ], **adam_kwargs)
     optimizers = [opt_muon, opt_adam]
     if ngram_params:
@@ -877,6 +881,13 @@ def main():
                 cur_ga, batch_lr_mul = 4, 2.0
             else:
                 cur_ga, batch_lr_mul = 8, 2.82842712
+        elif args.batch_schedule == "32k_65k_131k":
+            if prog < 0.25:
+                cur_ga, batch_lr_mul = 2, 1.0
+            elif prog < 0.65:
+                cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35
+            else:
+                cur_ga, batch_lr_mul = 8, 1.62450479  # 4**0.35
         else:
             cur_ga, batch_lr_mul = args.grad_accum, 1.0
         cur_inv_ga = 1.0 / cur_ga
@@ -919,6 +930,8 @@ def main():
             (loss * cur_inv_ga).backward()
             loss_accum_gpu.add_(loss.detach())
 
+        if args.grad_clip > 0.0:
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
         for opt in optimizers:
             opt.step()
         model.zero_grad(set_to_none=True)
@@ -944,6 +957,8 @@ def main():
             now = time.perf_counter()
             train_time_s += now - t_seg_start
             last_train_loss = (loss_accum_gpu * cur_inv_ga).item()
+            if not math.isfinite(last_train_loss):
+                raise RuntimeError(f"Non-finite train_loss={last_train_loss} at step {steps_done}; aborting.")
             if is_log:
                 ms_per_step = 1000.0 * train_time_s / steps_done
                 tok_per_s = tokens_seen / train_time_s
