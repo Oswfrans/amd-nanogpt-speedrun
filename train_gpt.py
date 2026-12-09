@@ -49,6 +49,7 @@ def load_data_shard(file: Path) -> Tensor:
         tokens = torch.empty(num_tokens, dtype=torch.uint16, pin_memory=True)
         nbytes = f.readinto(tokens.numpy())
         assert nbytes == 2 * num_tokens, f"short read in {file}: {nbytes} != {2 * num_tokens}"
+    assert int(tokens.numpy().max()) < 50304, f"token id out of vocab range in {file}"
     return tokens
 
 
@@ -152,16 +153,15 @@ def norm(x: Tensor) -> Tensor:
 
 
 class HalfTruncateRoPE(nn.Module):
-    """Half-truncate RoPE (rotates first 64 dims of 128-dim head, base freq 1/1024)."""
+    """Half-truncate RoPE: rotates dims 0:64 as (0:32, 32:64), leaving 64:128 truly stationary."""
 
     def __init__(self, head_dim: int, max_seq_len: int, rotary_dim: int = 64):
         super().__init__()
         self.head_dim = head_dim
         self.rotary_dim = min(rotary_dim, head_dim)
         angular_freq = (1.0 / 1024.0) ** torch.linspace(0.0, 1.0, steps=self.rotary_dim // 2, dtype=torch.float32)
-        angular_freq = torch.cat([angular_freq, angular_freq.new_zeros((head_dim - self.rotary_dim) // 2)])
         t = torch.arange(max_seq_len, dtype=torch.float32)
-        theta = torch.outer(t, angular_freq)  # [T, D//2]
+        theta = torch.outer(t, angular_freq)  # [T, rotary_dim//2]
         self.register_buffer("cos", theta.cos().bfloat16(), persistent=False)
         self.register_buffer("sin", theta.sin().bfloat16(), persistent=False)
 
@@ -170,10 +170,12 @@ class HalfTruncateRoPE(nn.Module):
         T = x.size(2)
         cos = self.cos[:T].unsqueeze(0).unsqueeze(0)
         sin = self.sin[:T].unsqueeze(0).unsqueeze(0)
-        x1, x2 = x.chunk(2, dim=-1)
+        x_rot = x[..., : self.rotary_dim]
+        x_pass = x[..., self.rotary_dim :]
+        x1, x2 = x_rot.chunk(2, dim=-1)
         y1 = x1 * cos + x2 * sin
         y2 = x1 * (-sin) + x2 * cos
-        return torch.cat((y1, y2), dim=-1)
+        return torch.cat((y1, y2, x_pass), dim=-1)
 
 
 class CausalSelfAttention(nn.Module):
@@ -412,15 +414,15 @@ class ChunkedSoftcapLinearCE(torch.autograd.Function):
 @dataclass
 class GPTConfig:
     vocab_size: int = 50304
-    num_layers: int = 12
+    num_layers: int = 10
     num_heads: int = 6
     head_dim: int = 128
     model_dim: int = 768
-    mlp_dim: int = 3072
+    mlp_dim: int = 2816
     max_seq_len: int = 2048
     softcap: float = 23.0
     ce_chunk_size: int = 4096
-    ngram_vocab_size: int = 524288
+    ngram_vocab_size: int = 0
     ngram_sign_pool_rows: int = 8192
 
 
@@ -428,27 +430,26 @@ class GPT(nn.Module):
     def __init__(self, cfg: GPTConfig):
         super().__init__()
         self.cfg = cfg
-        assert cfg.num_layers % 2 == 0
-        self.num_encoder_layers = cfg.num_layers // 2
-        self.num_decoder_layers = cfg.num_layers // 2
+        assert cfg.num_layers == 10, "Sparse #92 topology expects 10 layers (7 attn, 10 MLP)"
 
         # FP32 master weights for AdamW-updated embeddings & lm_head (prevents BF16 ULP swamping)
         self.embed = nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32)
         self.value_embeds = nn.ModuleList([
             nn.Embedding(cfg.vocab_size, cfg.model_dim, dtype=torch.float32) for _ in range(3)
         ])
-        self.ve_layer_map = {0: 0, 1: 1, 2: 2, cfg.num_layers - 3: 0, cfg.num_layers - 2: 1, cfg.num_layers - 1: 2}
+        # Value embeds on early (0, 1, 2) and late (7, 9) attention layers
+        self.ve_layer_map = {0: 0, 1: 1, 2: 2, 7: 1, 9: 2}
 
         # Smear (1-token lookback gate)
         self.smear_gate = nn.Linear(12, 1, bias=False, dtype=torch.float32)
         nn.init.zeros_(self.smear_gate.weight)
         self.smear_lambda = nn.Parameter(torch.zeros(1, dtype=torch.float32))
 
-        # Single-GPU Bigram + Trigram hash table + sign trick (optional, default 0 for Tier 1)
-        self.ngram_layers = {0, 1, 4, 5, 9}
+        # Single-GPU Bigram + Trigram hash table + sign trick (FP32 master when enabled)
+        self.ngram_layers = {0, 1, 4, 5, 8}
         if cfg.ngram_vocab_size > 0:
             assert cfg.ngram_vocab_size % 2 == 0
-            self.ngram_embed = nn.Embedding(cfg.ngram_vocab_size, cfg.model_dim, dtype=torch.bfloat16)
+            self.ngram_embed = nn.Embedding(cfg.ngram_vocab_size, cfg.model_dim, dtype=torch.float32)
             nn.init.zeros_(self.ngram_embed.weight)
             sign_pool = torch.randn(cfg.ngram_sign_pool_rows, cfg.model_dim).sign().bfloat16()
             sign_pool[sign_pool == 0] = 1.0
@@ -459,25 +460,26 @@ class GPT(nn.Module):
             self.ngram_lambdas = None
 
         self.rope = HalfTruncateRoPE(cfg.head_dim, cfg.max_seq_len)
-        # Drop layer 6 attention; gated XSA on (1, 3); partial key offset on odd attn layers
+        # #92 Sparse topology: 7 attention layers (0,1,2,3,5,7,9), 10 MLPs (0..9, mlp_dim=2816)
+        self.attn_layers = {0, 1, 2, 3, 5, 7, 9}
         self.xsa_layers = {1, 3}
-        self.drop_attn_layers = {6}
+        self.key_offset_layers = {1, 3, 5, 7, 9}
         self.blocks = nn.ModuleList([
             Block(
                 cfg.model_dim, cfg.num_heads, cfg.head_dim, cfg.mlp_dim,
-                has_attn=(i not in self.drop_attn_layers),
+                has_attn=(i in self.attn_layers),
                 has_ve=(i in self.ve_layer_map),
                 has_xsa=(i in self.xsa_layers),
-                key_offset=(i % 2 == 1 and i not in self.drop_attn_layers),
+                key_offset=(i in self.key_offset_layers),
             )
             for i in range(cfg.num_layers)
         ])
         self.lm_head = nn.Parameter(torch.zeros(cfg.vocab_size, cfg.model_dim, dtype=torch.float32))
 
-        # Per-layer learnable scalars (fp32); U-Net skips connect encoder 0..4 -> decoder 7..11 (no self-skip at layer 6)
+        # Per-layer learnable scalars (fp32); U-Net skips connect encoder (0,1,2,3) -> decoder (6,7,8,9)
         self.resid_lambdas = nn.Parameter(torch.ones(cfg.num_layers, dtype=torch.float32))
         self.x0_lambdas = nn.Parameter(torch.full((cfg.num_layers,), 0.1, dtype=torch.float32))
-        self.skip_weights = nn.Parameter(torch.ones(self.num_decoder_layers - 1, dtype=torch.float32))
+        self.skip_weights = nn.Parameter(torch.ones(4, dtype=torch.float32))
         self.ve_lambdas = nn.Parameter(torch.full((cfg.num_layers, 2), 0.5, dtype=torch.float32))
 
     def _compute_ngram(self, idx: Tensor) -> Tensor | None:
@@ -496,8 +498,8 @@ class GPT(nn.Module):
         bi_sign = ((48271 * x0) ^ (30011 * x1)) & sign_mask
         tri_sign = ((58699 * x0) ^ (39779 * x1) ^ (26801 * x2)) & sign_mask
         return (
-            self.ngram_embed(bi_id) * self.ngram_sign_pool[bi_sign]
-            + self.ngram_embed(tri_id) * self.ngram_sign_pool[tri_sign]
+            self.ngram_embed(bi_id).bfloat16() * self.ngram_sign_pool[bi_sign]
+            + self.ngram_embed(tri_id).bfloat16() * self.ngram_sign_pool[tri_sign]
         )
 
     def forward_trunk(self, idx: Tensor) -> Tensor:
@@ -511,26 +513,17 @@ class GPT(nn.Module):
         ve_list = [ve(idx).bfloat16() for ve in self.value_embeds]
         skip_connections: list[Tensor] = []
 
-        for i in range(self.num_encoder_layers):
+        for i in range(self.cfg.num_layers):
+            if i >= 6:
+                x = x + self.skip_weights[i - 6].to(x.dtype) * skip_connections.pop()
             x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
             if x_ngram is not None and i in self.ngram_layers:
                 x = x + self.ngram_lambdas[i].to(x.dtype) * x_ngram
             ve = ve_list[self.ve_layer_map[i]] if i in self.ve_layer_map else None
             vl = self.ve_lambdas[i] if i in self.ve_layer_map else None
             x = self.blocks[i](x, self.rope, ve, vl)
-            if i < self.num_encoder_layers - 1:
+            if i < 4:
                 skip_connections.append(x)
-
-        for i in range(self.num_encoder_layers, self.cfg.num_layers):
-            dec_idx = i - self.num_encoder_layers
-            if dec_idx > 0:
-                x = x + self.skip_weights[dec_idx - 1].to(x.dtype) * skip_connections.pop()
-            x = self.resid_lambdas[i].to(x.dtype) * x + self.x0_lambdas[i].to(x.dtype) * x0
-            if x_ngram is not None and i in self.ngram_layers:
-                x = x + self.ngram_lambdas[i].to(x.dtype) * x_ngram
-            ve = ve_list[self.ve_layer_map[i]] if i in self.ve_layer_map else None
-            vl = self.ve_lambdas[i] if i in self.ve_layer_map else None
-            x = self.blocks[i](x, self.rope, ve, vl)
 
         return norm(x)
 
@@ -696,6 +689,7 @@ def parse_args():
     p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ema-start-frac", type=float, default=0.65)
     p.add_argument("--ema-blend", type=float, default=0.55)
+    p.add_argument("--batch-schedule", type=str, default="none", choices=["none", "16k_32k_65k", "16k_32k_65k_131k"])
     p.add_argument("--cooldown-frac", type=float, default=0.4)
     p.add_argument("--warmup-steps", type=int, default=2)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
@@ -853,9 +847,31 @@ def main():
     ema_state: dict[str, Tensor] | None = None
     ema_start_step = int(args.steps * args.ema_start_frac)
     ema_count = 0
+    tokens_seen = 0
 
     for step in range(args.steps):
-        lr_mul = get_lr_mul(step, args.steps, args.cooldown_frac)
+        prog = step / max(args.steps, 1)
+        if args.batch_schedule == "16k_32k_65k":
+            if prog < 0.30:
+                cur_ga, batch_lr_mul = 1, 1.0
+            elif prog < 0.65:
+                cur_ga, batch_lr_mul = 2, 1.41421356
+            else:
+                cur_ga, batch_lr_mul = 4, 2.0
+        elif args.batch_schedule == "16k_32k_65k_131k":
+            if prog < 0.20:
+                cur_ga, batch_lr_mul = 1, 1.0
+            elif prog < 0.45:
+                cur_ga, batch_lr_mul = 2, 1.41421356
+            elif prog < 0.75:
+                cur_ga, batch_lr_mul = 4, 2.0
+            else:
+                cur_ga, batch_lr_mul = 8, 2.82842712
+        else:
+            cur_ga, batch_lr_mul = args.grad_accum, 1.0
+        cur_inv_ga = 1.0 / cur_ga
+
+        lr_mul = get_lr_mul(step, args.steps, args.cooldown_frac) * batch_lr_mul
         for opt in optimizers:
             for g in opt.param_groups:
                 g["lr"] = g["initial_lr"] * lr_mul
@@ -872,7 +888,7 @@ def main():
             w1_mtp, w2_mtp = 0.0, 0.0
 
         loss_accum_gpu = torch.zeros((), device=device, dtype=torch.float32)
-        for _ in range(args.grad_accum):
+        for _ in range(cur_ga):
             x, y = train_loader.next_batch()
             h = trunk_fn(x)
             if args.mtp and (w1_mtp > 0.0 or w2_mtp > 0.0):
@@ -886,13 +902,14 @@ def main():
                 loss = ChunkedSoftcapLinearCE.apply(
                     h.reshape(-1, h.size(-1)), model.lm_head, y.reshape(-1), cfg.softcap, cfg.ce_chunk_size
                 )
-            (loss * inv_ga).backward()
+            (loss * cur_inv_ga).backward()
             loss_accum_gpu.add_(loss.detach())
 
         for opt in optimizers:
             opt.step()
         model.zero_grad(set_to_none=True)
         steps_done = step + 1
+        tokens_seen += args.micro_batch * args.seq_len * cur_ga
 
         if args.ema and steps_done >= ema_start_step and steps_done % 4 == 0:
             with torch.no_grad():
@@ -912,12 +929,13 @@ def main():
             torch.cuda.synchronize()
             now = time.perf_counter()
             train_time_s += now - t_seg_start
-            last_train_loss = (loss_accum_gpu * inv_ga).item()
+            last_train_loss = (loss_accum_gpu * cur_inv_ga).item()
             if is_log:
                 ms_per_step = 1000.0 * train_time_s / steps_done
-                tok_per_s = tokens_per_step * steps_done / train_time_s
-                print(f"step {steps_done:4d}/{args.steps} | train_loss {last_train_loss:.4f} | "
-                      f"train_time {train_time_s:7.2f}s | {ms_per_step:7.1f} ms/step | {tok_per_s:8,.0f} tok/s")
+                tok_per_s = tokens_seen / train_time_s
+                print(f"step {steps_done:4d}/{args.steps} (ga={cur_ga}, {tokens_seen/1e6:5.2f}M tok) | "
+                      f"train_loss {last_train_loss:.4f} | train_time {train_time_s:7.2f}s | "
+                      f"{ms_per_step:7.1f} ms/step | {tok_per_s:8,.0f} tok/s")
             if is_val:
                 t_val0 = time.perf_counter()
                 vl = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
@@ -942,11 +960,12 @@ def main():
             with torch.no_grad():
                 for n, p in model.named_parameters():
                     pf = p.detach().float()
-                    norm_before = pf.norm()
                     blended = torch.lerp(pf, ema_state[n], args.ema_blend)
-                    norm_after = blended.norm()
-                    if norm_after > 0:
-                        blended.mul_(norm_before / norm_after)
+                    if p.ndim >= 2:
+                        norm_before = pf.norm()
+                        norm_after = blended.norm()
+                        if norm_after > 0:
+                            blended.mul_(norm_before / norm_after)
                     p.copy_(blended.to(p.dtype))
         t_val0 = time.perf_counter()
         final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
@@ -956,10 +975,10 @@ def main():
     total_wall_s = time.perf_counter() - t_wall_start
     peak_mem_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
     avg_step_ms = 1000.0 * train_time_s / max(steps_done, 1)
-    avg_tok_s = (tokens_per_step * steps_done) / max(train_time_s, 1e-6)
+    avg_tok_s = tokens_seen / max(train_time_s, 1e-6)
 
     print("=== SUMMARY ===")
-    print(f"run_name={args.run_name} | steps_done={steps_done} | final_val_loss={final_val_loss:.4f} | last_train_loss={last_train_loss:.4f}")
+    print(f"run_name={args.run_name} | steps_done={steps_done} | tokens_seen={tokens_seen:,} | final_val_loss={final_val_loss:.4f} | last_train_loss={last_train_loss:.4f}")
     print(f"train_time_s={train_time_s:.2f} | compile_warmup_s={compile_warmup_s:.2f} | "
           f"val_time_s={total_val_time_s:.2f} | total_wall_s={total_wall_s:.2f}")
     print(f"step_time_ms={avg_step_ms:.1f} | tokens_per_sec={avg_tok_s:,.0f} | peak_mem_gib={peak_mem_gib:.2f}")
