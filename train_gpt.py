@@ -89,6 +89,23 @@ class BOSAlignedDataLoader:
         else:
             self.bos_pos = 0
 
+    def set_shape(self, batch_size: int, seq_len: int):
+        if batch_size == self.batch_size and seq_len == self.seq_len:
+            return
+        for s in range(self.ring_size):
+            if self.slot_used[s]:
+                self.slot_events[s].synchronize()
+        self.batch_size = batch_size
+        self.seq_len = seq_len
+        self.ring_idx = 0
+        self.pinned_bufs = [
+            torch.empty((batch_size, seq_len + 1), dtype=torch.uint16, pin_memory=True)
+            for _ in range(self.ring_size)
+        ]
+        self.pinned_nps = [buf.numpy() for buf in self.pinned_bufs]
+        self.slot_events = [torch.cuda.Event() for _ in range(self.ring_size)]
+        self.slot_used = [False] * self.ring_size
+
     def next_batch(self) -> tuple[Tensor, Tensor]:
         B, T = self.batch_size, self.seq_len
         n_bos = len(self.bos_idx)
@@ -154,17 +171,31 @@ def norm(x: Tensor) -> Tensor:
 
 
 class HalfTruncateRoPE(nn.Module):
-    """Half-truncate RoPE: rotates dims 0:64 as (0:32, 32:64), leaving 64:128 truly stationary."""
+    """Half-truncate RoPE: rotates dims 0:64 as (0:32, 32:64), leaving 64:128 truly stationary, with YaRN."""
 
     def __init__(self, head_dim: int, max_seq_len: int, rotary_dim: int = 64):
         super().__init__()
         self.head_dim = head_dim
+        self.max_seq_len = max_seq_len
         self.rotary_dim = min(rotary_dim, head_dim)
         angular_freq = (1.0 / 1024.0) ** torch.linspace(0.0, 1.0, steps=self.rotary_dim // 2, dtype=torch.float32)
-        t = torch.arange(max_seq_len, dtype=torch.float32)
-        theta = torch.outer(t, angular_freq)  # [T, rotary_dim//2]
-        self.register_buffer("cos", theta.cos().bfloat16(), persistent=False)
-        self.register_buffer("sin", theta.sin().bfloat16(), persistent=False)
+        self.register_buffer("angular_freq", angular_freq, persistent=False)
+        self.register_buffer("cos", torch.empty(max_seq_len, self.rotary_dim // 2, dtype=torch.bfloat16), persistent=False)
+        self.register_buffer("sin", torch.empty(max_seq_len, self.rotary_dim // 2, dtype=torch.bfloat16), persistent=False)
+        self._rebuild()
+
+    def _rebuild(self):
+        t = torch.arange(self.max_seq_len, device=self.angular_freq.device, dtype=torch.float32)
+        theta = torch.outer(t, self.angular_freq)
+        self.cos.copy_(theta.cos().bfloat16())
+        self.sin.copy_(theta.sin().bfloat16())
+
+    def apply_yarn(self, old_window: int, new_window: int, alpha: int = 1, beta: int = 32):
+        rotations = old_window * self.angular_freq / (2.0 * math.pi)
+        scaling_factor = old_window / new_window
+        interp = torch.clamp((rotations - alpha) / (beta - alpha), 0.0, 1.0)
+        self.angular_freq.mul_(scaling_factor + interp * (1.0 - scaling_factor))
+        self._rebuild()
 
     def forward(self, x: Tensor) -> Tensor:
         # x: [B, H, T, D]
@@ -707,6 +738,7 @@ def parse_args():
     p.add_argument("--ema-blend", type=float, default=0.55)
     p.add_argument("--batch-schedule", type=str, default="none",
                    choices=["none", "16k_32k_65k", "16k_32k_65k_131k", "32k_65k_131k"])
+    p.add_argument("--seq-schedule", type=str, default="none", choices=["none", "1024_2048"])
     p.add_argument("--twin-rail", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--grad-clip", type=float, default=1.0)
     p.add_argument("--adam-wd", type=float, default=0.01)
@@ -875,8 +907,21 @@ def main():
     tokens_seen = 0
     untie_step = int(args.steps * args.untie_frac)
     is_tied = untie_step > 0
+    yarn_applied = False
 
     for step in range(args.steps):
+        prog = step / max(args.steps, 1)
+        if args.seq_schedule == "1024_2048" and not yarn_applied and prog >= 0.65:
+            torch.cuda.synchronize()
+            train_loader.set_shape(args.micro_batch // 2, args.seq_len * 2)
+            model.rope.apply_yarn(args.seq_len, args.seq_len * 2)
+            scale_mul = 0.2 * math.log(2.0) + 1.0
+            for blk in model.blocks:
+                if blk.attn is not None:
+                    blk.attn.attn_scale *= scale_mul
+            yarn_applied = True
+            print(f"  [yarn @ step {step}] Switched to seq_len={args.seq_len*2} (mb={args.micro_batch//2}) + YaRN (attn_scale*={scale_mul:.4f})")
+
         if is_tied and step >= untie_step:
             with torch.no_grad():
                 model.embed.weight.copy_(model.lm_head)
@@ -890,8 +935,6 @@ def main():
             is_tied = False
             print(f"  [untie @ step {step}] Untied embed from lm_head (copied weights & Adam state)")
         cur_embed_w = model.lm_head if is_tied else model.embed.weight
-
-        prog = step / max(args.steps, 1)
         if args.batch_schedule == "16k_32k_65k":
             if prog < 0.30:
                 cur_ga, batch_lr_mul = 1, 1.0
