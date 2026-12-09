@@ -53,3 +53,13 @@
 - **Wave 1 Tier 1 Verification (`w1_tier1`, `cbe4584`)**:
   - **`train_time_s = 515.17s` (`8.59 min`)** vs v0 **`602.43s` (`10.04 min`)** — **-87.3s (-14.5%)** pure wall-clock speedup!
   - **`val_loss = 5.2263`** vs v0 `5.2261` (exact parity), **`22,898 tok/s`** (**+16.9%** sustained), `peak_mem = 8.72 GiB`, `compile_warmup_s = 3.87s`.
+
+### Wave 2 — Algorithmic & Sample-Efficiency Sprint (`82bcfdc` -> `w2_05`)
+- **Lever 1 (`w2_01a_bs32k_lr07`)**: `32,768` tok/step (`mb=16, ga=2`, `0.7×` LR) -> **`328.14s`** (`val_loss=5.1594` @ step 220; `-36.3%` vs Wave 1, `-45.5%` vs v0). (`1.0×` LR was +0.13 worse at step 40, aborted.)
+- **Lever 2 (`w2_02_ngram`)**: 524K Bigram+Trigram hash + sign trick helped at steps 20–40 (`-0.13`), but evaporated by step 160 (`5.4969` vs `5.4916`) at `< 8M` tokens while costing `-7%` tok/s. Disabled by default (`--ngram-vocab 0`; available via CLI for Tier 2/3).
+- **Lever 3 (`w2_03_anvil_normuon`, `82bcfdc`)**: `#28` Astra hygiene fixes (`Event` fence on pinned ring, `valid` target guard, `int64` row stride) + 6-step ANVIL quintic cascade + NorMuon per-lane energy equalizer + split Q/K/V orthogonalization + 2× `mlp.proj_w` LR + cautious WD (`0.5`) + FP32 master/state for AdamW params -> **`308.38s`** (`val_loss=5.2166` @ step 200; `-48.8%` vs v0).
+- **Lever 4 (`w2_04_arch`, `0e608bc`)**: Asymmetric `23*sigmoid((x+5)/7.5)` softcap (grad-checked `4.77e-7`) + smear (1-token lookback) + fixed U-Net skips (`0..4 -> 7..11`, no self-skip) + drop layer 6 attention + gated XSA (layers 1, 3) + partial key offset (odd layers) -> **`266.40s`** (`val_loss=5.1648` @ step 180; `22,141 tok/s`; **`-55.8%` = 2.26× vs v0**).
+- **Lever 5 (`w2_05a_mtp`, `w2_05b_bs16k`, `w2_05c_bs16k_mtp`)**:
+  - Fused Multi-Token Prediction (`t+1, t+2, t+3`) inside `_softcap_ce_kernel` (ZERO extra `lm_head` GEMM; grad-checked `loss_diff=0.0, dx_diff=7.6e-6`; eval strictly next-token only): cut `32K` from `266.40s -> 237.52s` (`val_loss=5.2208`).
+  - `16K` tok/step (`ga=1`, `0.5×` LR): **`223.90s`** (`val_loss=5.2264` @ step 275, **2.69× faster than v0**); with Fused MTP: **`225.10s`** (`val_loss=5.2103`, `-0.0161` better val loss at same step).
+  - Tail EMA (`w2_tier1_final`, 255 steps): `5.2658` at `207.99s` (EMA from 65% lags during steep early descent; keep `--no-ema` default for Tier 1, enable `--ema` for Tier 2/3).

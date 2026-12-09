@@ -252,20 +252,40 @@ class Block(nn.Module):
 @triton.jit
 def _softcap_ce_kernel(
     raw_ptr,
-    targets_ptr,
+    targets0_ptr,
+    targets1_ptr,
+    targets2_ptr,
     losses_ptr,
     stride_row,
     V,
     softcap: tl.constexpr,
     inv_n,
+    w1,
+    w2,
+    USE_MTP: tl.constexpr,
     COMPUTE_GRAD: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    """Wave32-tuned Triton fused asymmetric-sigmoid softcap 23*sigmoid((x+5)/7.5) + CE."""
+    """Wave32-tuned Triton fused asymmetric-sigmoid softcap 23*sigmoid((x+5)/7.5) + CE (+ optional MTP)."""
     row = tl.program_id(0).to(tl.int64)
     row_ptr = raw_ptr + row * stride_row
-    target = tl.load(targets_ptr + row)
-    valid = (target >= 0) & (target < V)
+    t0 = tl.load(targets0_ptr + row)
+    valid0 = (t0 >= 0) & (t0 < V)
+    if USE_MTP:
+        t1 = tl.load(targets1_ptr + row)
+        t2 = tl.load(targets2_ptr + row)
+        valid1 = (w1 > 0.0) & (t1 >= 0) & (t1 < V)
+        valid2 = (w2 > 0.0) & (t2 >= 0) & (t2 < V)
+        w1_eff = tl.where(valid1, w1, 0.0)
+        w2_eff = tl.where(valid2, w2, 0.0)
+    else:
+        t1 = 0
+        t2 = 0
+        valid1 = False
+        valid2 = False
+        w1_eff = 0.0
+        w2_eff = 0.0
+
     inv_75 = 1.0 / 7.5
     dscale = softcap * inv_75
 
@@ -285,23 +305,34 @@ def _softcap_ce_kernel(
         m = m_new
     lse = m + tl.log(s)
 
-    safe_t = tl.where(valid, target, 0)
-    r_t = tl.load(row_ptr + safe_t, mask=valid, other=0.0).to(tl.float32)
-    sig_t = tl.sigmoid((r_t + 5.0) * inv_75)
-    loss_val = tl.where(valid, lse - softcap * sig_t, 0.0)
+    safe_t0 = tl.where(valid0, t0, 0)
+    r_t0 = tl.load(row_ptr + safe_t0, mask=valid0, other=0.0).to(tl.float32)
+    loss_val = tl.where(valid0, lse - softcap * tl.sigmoid((r_t0 + 5.0) * inv_75), 0.0)
+    if USE_MTP:
+        safe_t1 = tl.where(valid1, t1, 0)
+        r_t1 = tl.load(row_ptr + safe_t1, mask=valid1, other=0.0).to(tl.float32)
+        loss_val = loss_val + w1_eff * (lse - softcap * tl.sigmoid((r_t1 + 5.0) * inv_75))
+        safe_t2 = tl.where(valid2, t2, 0)
+        r_t2 = tl.load(row_ptr + safe_t2, mask=valid2, other=0.0).to(tl.float32)
+        loss_val = loss_val + w2_eff * (lse - softcap * tl.sigmoid((r_t2 + 5.0) * inv_75))
     tl.store(losses_ptr + row, loss_val)
 
     # Pass 2: overwrite raw in-place with BF16 d(loss)/d(raw)
     if COMPUTE_GRAD:
-        row_scale = tl.where(valid, inv_n * dscale, 0.0)
+        w0_eff = tl.where(valid0, 1.0, 0.0)
+        w_sum = w0_eff + w1_eff + w2_eff
+        row_scale = inv_n * dscale
         for col in range(0, V, BLOCK_V):
             offs = col + tl.arange(0, BLOCK_V)
             mask = offs < V
             r = tl.load(row_ptr + offs, mask=mask, other=0.0).to(tl.float32)
             sig = tl.sigmoid((r + 5.0) * inv_75)
             logits = softcap * sig
-            prob = tl.exp(logits - lse)
-            prob = tl.where(valid & (offs == target), prob - 1.0, prob)
+            prob = tl.exp(logits - lse) * w_sum
+            prob = tl.where(valid0 & (offs == t0), prob - 1.0, prob)
+            if USE_MTP:
+                prob = tl.where(valid1 & (offs == t1), prob - w1_eff, prob)
+                prob = tl.where(valid2 & (offs == t2), prob - w2_eff, prob)
             draw = prob * sig * (1.0 - sig) * row_scale
             tl.store(row_ptr + offs, draw.to(tl.bfloat16), mask=mask)
 
@@ -311,23 +342,28 @@ def _softcap_ce_chunk_fwd(x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: flo
     C, V = raw.shape
     losses = torch.empty((C,), device=raw.device, dtype=torch.float32)
     _softcap_ce_kernel[(C,)](
-        raw, t_c, losses, raw.stride(0), V,
-        softcap=softcap, inv_n=1.0, COMPUTE_GRAD=False,
+        raw, t_c, t_c, t_c, losses, raw.stride(0), V,
+        softcap=softcap, inv_n=1.0, w1=0.0, w2=0.0,
+        USE_MTP=False, COMPUTE_GRAD=False,
         BLOCK_V=4096, num_warps=8, num_stages=1,
     )
     return losses.sum()
 
 
 def _softcap_ce_chunk_fwd_bwd(
-    x_c: Tensor, weight: Tensor, t_c: Tensor, softcap: float, inv_n: float
+    x_c: Tensor, weight: Tensor, t0_c: Tensor, t1_c: Tensor | None, t2_c: Tensor | None,
+    softcap: float, inv_n: float, w1: float = 0.0, w2: float = 0.0,
 ) -> tuple[Tensor, Tensor, Tensor]:
-    """Single-GEMM Triton fused chunk forward+backward: computes loss_c, dx_c, dw_c with zero FP32 logit alloc."""
+    """Single-GEMM Triton fused chunk forward+backward (+ optional MTP) with zero FP32 logit alloc."""
     raw = F.linear(x_c, weight)  # [C, V] bf16, overwritten in-place with draw
     C, V = raw.shape
     losses = torch.empty((C,), device=raw.device, dtype=torch.float32)
+    use_mtp = (w1 > 0.0 or w2 > 0.0) and (t1_c is not None) and (t2_c is not None)
     _softcap_ce_kernel[(C,)](
-        raw, t_c, losses, raw.stride(0), V,
-        softcap=softcap, inv_n=inv_n, COMPUTE_GRAD=True,
+        raw, t0_c, t1_c if use_mtp else t0_c, t2_c if use_mtp else t0_c,
+        losses, raw.stride(0), V,
+        softcap=softcap, inv_n=inv_n, w1=w1, w2=w2,
+        USE_MTP=use_mtp, COMPUTE_GRAD=True,
         BLOCK_V=4096, num_warps=8, num_stages=1,
     )
     dx_c = raw @ weight
@@ -336,10 +372,12 @@ def _softcap_ce_chunk_fwd_bwd(
 
 
 class ChunkedSoftcapLinearCE(torch.autograd.Function):
-    """Exact single-GEMM chunked lm_head + tanh softcap + CE (computes dx, dw in forward, zero recompute)."""
+    """Exact single-GEMM chunked lm_head + softcap + CE (+ optional MTP), zero recompute."""
 
     @staticmethod
-    def forward(ctx, x: Tensor, weight: Tensor, targets: Tensor, softcap: float, chunk_size: int) -> Tensor:
+    def forward(ctx, x: Tensor, weight: Tensor, targets0: Tensor, softcap: float, chunk_size: int,
+                targets1: Tensor | None = None, targets2: Tensor | None = None,
+                w1: float = 0.0, w2: float = 0.0) -> Tensor:
         N = x.size(0)
         inv_n = 1.0 / N
         loss_sum = x.new_zeros((), dtype=torch.float32)
@@ -350,7 +388,10 @@ class ChunkedSoftcapLinearCE(torch.autograd.Function):
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
                 loss_c, dx_c, dw_c = _softcap_ce_chunk_fwd_bwd(
-                    x[start:end], w_bf16, targets[start:end], softcap, inv_n
+                    x[start:end], w_bf16, targets0[start:end],
+                    targets1[start:end] if targets1 is not None else None,
+                    targets2[start:end] if targets2 is not None else None,
+                    softcap, inv_n, w1, w2,
                 )
                 loss_sum = loss_sum + loss_c
                 dx[start:end] = dx_c
@@ -359,13 +400,13 @@ class ChunkedSoftcapLinearCE(torch.autograd.Function):
         else:
             for start in range(0, N, chunk_size):
                 end = min(start + chunk_size, N)
-                loss_sum = loss_sum + _softcap_ce_chunk_fwd(x[start:end], w_bf16, targets[start:end], softcap)
+                loss_sum = loss_sum + _softcap_ce_chunk_fwd(x[start:end], w_bf16, targets0[start:end], softcap)
         return loss_sum * inv_n
 
     @staticmethod
     def backward(ctx, grad_output: Tensor):
         dx, dw = ctx.saved_tensors
-        return dx * grad_output.to(dx.dtype), dw * grad_output.to(dw.dtype), None, None, None
+        return dx * grad_output.to(dx.dtype), dw * grad_output.to(dw.dtype), None, None, None, None, None, None, None
 
 
 @dataclass
@@ -651,6 +692,10 @@ def parse_args():
     p.add_argument("--adam-scalar-lr", type=float, default=0.028)
     p.add_argument("--adam-mode", type=str, default="fused", choices=["default", "foreach", "fused"])
     p.add_argument("--batched-muon", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--mtp", action=argparse.BooleanOptionalAction, default=True)
+    p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
+    p.add_argument("--ema-start-frac", type=float, default=0.65)
+    p.add_argument("--ema-blend", type=float, default=0.55)
     p.add_argument("--cooldown-frac", type=float, default=0.4)
     p.add_argument("--warmup-steps", type=int, default=2)
     p.add_argument("--compile", action=argparse.BooleanOptionalAction, default=True)
@@ -756,9 +801,17 @@ def main():
         for _ in range(args.warmup_steps):
             wx, wy = train_loader.next_batch()
             h = trunk_fn(wx)
-            loss = ChunkedSoftcapLinearCE.apply(
-                h.reshape(-1, h.size(-1)), model.lm_head, wy.reshape(-1), cfg.softcap, cfg.ce_chunk_size
-            )
+            if args.mtp:
+                wy1 = F.pad(wy[:, 1:], (0, 1), value=-1).reshape(-1)
+                wy2 = F.pad(wy[:, 2:], (0, 2), value=-1).reshape(-1)
+                loss = ChunkedSoftcapLinearCE.apply(
+                    h.reshape(-1, h.size(-1)), model.lm_head, wy.reshape(-1), cfg.softcap, cfg.ce_chunk_size,
+                    wy1, wy2, 0.5, 0.25,
+                )
+            else:
+                loss = ChunkedSoftcapLinearCE.apply(
+                    h.reshape(-1, h.size(-1)), model.lm_head, wy.reshape(-1), cfg.softcap, cfg.ce_chunk_size
+                )
             loss.backward()
             for opt in optimizers:
                 opt.step()
@@ -796,6 +849,11 @@ def main():
     steps_done = 0
     inv_ga = 1.0 / args.grad_accum
 
+    # Optional Tail Weight Averaging (FP32 EMA + decontraction)
+    ema_state: dict[str, Tensor] | None = None
+    ema_start_step = int(args.steps * args.ema_start_frac)
+    ema_count = 0
+
     for step in range(args.steps):
         lr_mul = get_lr_mul(step, args.steps, args.cooldown_frac)
         for opt in optimizers:
@@ -805,13 +863,29 @@ def main():
         for g in opt_muon.param_groups:
             g["momentum"] = (1.0 - frac) * 0.85 + frac * 0.95
 
+        # MTP weights decay linearly to 0 over first 70% of steps
+        if args.mtp:
+            mtp_prog = min(step / max(int(args.steps * 0.7), 1), 1.0)
+            w1_mtp = 0.5 * (1.0 - mtp_prog)
+            w2_mtp = 0.25 * (1.0 - mtp_prog)
+        else:
+            w1_mtp, w2_mtp = 0.0, 0.0
+
         loss_accum_gpu = torch.zeros((), device=device, dtype=torch.float32)
         for _ in range(args.grad_accum):
             x, y = train_loader.next_batch()
             h = trunk_fn(x)
-            loss = ChunkedSoftcapLinearCE.apply(
-                h.reshape(-1, h.size(-1)), model.lm_head, y.reshape(-1), cfg.softcap, cfg.ce_chunk_size
-            )
+            if args.mtp and (w1_mtp > 0.0 or w2_mtp > 0.0):
+                y1 = F.pad(y[:, 1:], (0, 1), value=-1).reshape(-1)
+                y2 = F.pad(y[:, 2:], (0, 2), value=-1).reshape(-1)
+                loss = ChunkedSoftcapLinearCE.apply(
+                    h.reshape(-1, h.size(-1)), model.lm_head, y.reshape(-1), cfg.softcap, cfg.ce_chunk_size,
+                    y1, y2, w1_mtp, w2_mtp,
+                )
+            else:
+                loss = ChunkedSoftcapLinearCE.apply(
+                    h.reshape(-1, h.size(-1)), model.lm_head, y.reshape(-1), cfg.softcap, cfg.ce_chunk_size
+                )
             (loss * inv_ga).backward()
             loss_accum_gpu.add_(loss.detach())
 
@@ -819,6 +893,17 @@ def main():
             opt.step()
         model.zero_grad(set_to_none=True)
         steps_done = step + 1
+
+        if args.ema and steps_done >= ema_start_step and steps_done % 4 == 0:
+            with torch.no_grad():
+                if ema_state is None:
+                    ema_state = {n: p.detach().float().clone() for n, p in model.named_parameters()}
+                    ema_count = 1
+                else:
+                    ema_count += 1
+                    rate = 2.0 / (ema_count + 1.0)
+                    for n, p in model.named_parameters():
+                        ema_state[n].lerp_(p.detach().float(), rate)
 
         is_log = (steps_done % args.log_every == 0) or (step == 0) or (steps_done == args.steps)
         is_val = (args.val_every > 0 and steps_done % args.val_every == 0 and steps_done != args.steps)
@@ -853,6 +938,16 @@ def main():
 
     # Final validation if we didn't just evaluate on the last step
     if not (args.target_val_loss > 0.0 and final_val_loss <= args.target_val_loss):
+        if args.ema and ema_state is not None:
+            with torch.no_grad():
+                for n, p in model.named_parameters():
+                    pf = p.detach().float()
+                    norm_before = pf.norm()
+                    blended = torch.lerp(pf, ema_state[n], args.ema_blend)
+                    norm_after = blended.norm()
+                    if norm_after > 0:
+                        blended.mul_(norm_before / norm_after)
+                    p.copy_(blended.to(p.dtype))
         t_val0 = time.perf_counter()
         final_val_loss = evaluate(model, trunk_fn, val_loader, cfg.ce_chunk_size)
         torch.cuda.synchronize()
