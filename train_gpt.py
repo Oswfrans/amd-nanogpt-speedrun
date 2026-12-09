@@ -1290,8 +1290,10 @@ def main():
                 final_val_loss = vl
                 print(f"  [val @ step {steps_done}] val_loss={vl:.4f} | pure_train_time={train_time_s:.2f}s (eval {val_dt:.2f}s)")
                 if args.save_ckpt:
+                    os.makedirs(os.path.dirname(args.save_ckpt) or ".", exist_ok=True)
                     tmp_p = args.save_ckpt + ".tmp"
                     torch.save({"step": steps_done, "tokens_seen": tokens_seen, "val_loss": vl,
+                                "yarn_applied": yarn_applied, "is_tied": is_tied,
                                 "model": model.state_dict()}, tmp_p)
                     os.replace(tmp_p, args.save_ckpt)
                 if args.target_val_loss > 0.0 and vl <= args.target_val_loss:
@@ -1332,6 +1334,14 @@ def main():
         )
         torch.cuda.synchronize()
         total_val_time_s += time.perf_counter() - t_val0
+        if args.save_ckpt:
+            os.makedirs(os.path.dirname(args.save_ckpt) or ".", exist_ok=True)
+            tmp_p = args.save_ckpt + ".tmp"
+            torch.save({"step": steps_done, "tokens_seen": tokens_seen, "val_loss": final_val_loss,
+                        "val_loss_canon": final_val_loss_canon, "yarn_applied": yarn_applied,
+                        "is_tied": is_tied, "ema_applied": args.ema and ema_state is not None,
+                        "model": model.state_dict()}, tmp_p)
+            os.replace(tmp_p, args.save_ckpt)
 
     total_wall_s = time.perf_counter() - t_wall_start
     peak_mem_gib = torch.cuda.max_memory_allocated() / (1024 ** 3)
