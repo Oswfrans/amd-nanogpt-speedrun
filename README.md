@@ -2,9 +2,9 @@
 
 Single-chip AMD ROCm port and overnight speedrun of [`kellerjordan/modded-nanogpt`](https://github.com/kellerjordan/modded-nanogpt) on an **AMD Ryzen AI MAX+ 395 w/ Radeon 8060S** (Strix Halo, `gfx1151`, RDNA 3.5, 40 CUs, 31.04 GiB unified GTT).
 
-| Sustained Throughput | Tier 1 Speedup (`val <= 5.25`) | Official 10.49M-Token Hero Val Loss |
+| Peak Sustained Throughput | Tier 1 Speedup (`val <= 5.25`) | Official 10.49M-Token Hero Val Loss |
 | :---: | :---: | :---: |
-| **`30,514 tok/s`**<br>*(+55.8% vs v0 `19,581 tok/s`)* | **`2.69×`**<br>*(`602.43s → 223.90s`)* | **`3.8183`**<br>*(`361.27M` unique tokens in `3.29h`, zero wrap)* |
+| **`30,514 tok/s`**<br>*(+55.8% vs v0 `19,581 tok/s`)* | **`2.69×`**<br>*(`602.43s → 223.90s`)* | **`3.7129`** *(raw `3.7163`)*<br>*(`337.18M` unique tokens in `3.32h`, zero wrap)* |
 
 > **Hardware baseline** (`scripts/bench_hw.py`): ~40 TFLOPS BF16 WMMA, ~214 GB/s LPDDR5X D2D bandwidth, `9.55 GiB` peak GPU memory during hero training.
 
@@ -48,16 +48,19 @@ PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
   --steps 275 --micro-batch 16 --grad-accum 1 --seq-len 1024 \
   --val-tokens 1048576 --val-seq-len 2048 --no-ema
 
-# Official 10,485,760-token Hero Run (4500 steps, 361.27M unique tokens, ~3.29h)
+# Official 10,485,760-token Hero Run v3 (4200 steps, 337.18M unique tokens, ~3.32h -> 3.7129 canon / 3.7163 raw)
 TORCH_ROCM_AOTRITON_ENABLE_EXPERIMENTAL=1 \
 TORCH_BLAS_PREFER_HIPBLASLT=0 \
 HIP_VISIBLE_DEVICES=0 \
 PYTORCH_HIP_ALLOC_CONF=expandable_segments:True \
   .venv/bin/python train_gpt.py \
-  --steps 4500 --micro-batch 16 --grad-accum 2 --batch-schedule 32k_65k_131k \
-  --muon-lr 0.025 --adam-embed-lr 0.22 --adam-head-lr 0.004 --adam-scalar-lr 0.012 \
-  --grad-clip 1.0 --adam-wd 0.01 --ema --val-tokens 10485760 --val-seq-len 2048 \
-  --val-every 1125 --log-every 225 --run-name tier3_hero_v2
+  --steps 4200 --micro-batch 16 --grad-accum 2 --batch-schedule 32k_65k_131k \
+  --seq-schedule 1024_2048 --muon-lr 0.032 --adam-embed-lr 0.012 --adam-head-lr 0.012 \
+  --adam-ve-lr 0.05 --adam-scalar-lr 0.015 --adam-wd 0.005 --grad-clip 1.0 \
+  --untie-frac 0.70 --cooldown-frac 0.50 --twin-rail --mtp --prefix-loss \
+  --no-paired-heads --adam-every-2 --canon-mask --ema \
+  --val-tokens 10485760 --val-seq-len 2048 --val-every 1050 --log-every 210 \
+  --run-name tier3_hero_v3
 ```
 
 ## Key Optimizations for `gfx1151`

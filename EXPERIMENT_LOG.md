@@ -91,3 +91,14 @@
 - **`s3_01_adam2_paired`** (`121309d`): Paired-head attention on `(0, 2, 5)` (causality-checked `0.0`) + `adam_every_2_steps` (`cur_ga >= 2`) + zero-recompile YaRN `attn_scale_mul` buffer -> `val_loss = 4.1176` (`1663.63s`, `23,636 tok/s`, `-0.0185` vs `s2_03`, `-0.0978` vs `w3_00`).
 - **`s3_02_canon_sparsengram`**: Sparse BF16 2M-row n-gram table (`SparseRowRMSAdam`) dropped throughput `-26%` (`18,123 tok/s` due to ROCm sparse coalesce) and NaN'd at step 100. Reverted n-gram (`--ngram-vocab 0`), kept legal `canonical_mask.py` dual eval.
 - **`s3_02b_nopaired_adam2_canon`** (`f0005f9`, **Hero v3 Winner**): `--no-paired-heads --adam-every-2 --seq-schedule 1024_2048 --mtp --prefix-loss --canon-mask --ema` -> **`1449.41s` (`27,129 tok/s`, +14.8% faster than `s3_01` and +5.1% faster than `s2_03`!)**, **`val_loss_raw = 4.1225` / `val_loss_canon = 4.1173`** (`-0.0052` free legal BPE mask, `-0.0981` vs `w3_00` at identical `39.32M` tokens, `9.55 GiB`). Downloaded shards `000009..000010` (10 shards ready).
+
+### Tier 3 Official Hero Run v3 (`a01ff9c`, Official `10,485,760`-Token FineWeb Validation, Raw + Legal Canonical BPE)
+- **`tier3_hero_v3`** (`a01ff9c`, 4200 steps = **`337,182,720` unique single-epoch FineWeb tokens**, zero wrap across shards `000001..000006` of 10 available, `32k_65k_131k` + `1024_2048` zero-recompile YaRN + tie→untie@70% + Fused MTP + Prefix Token Loss + per-head `ve_gate` + `adam_every_2` + Tail EMA + legal GPT-2 canonical BPE dual eval):
+  - Step 1050 (`34.41M` tok, `1170.8s`, `29,386 tok/s`): `val_loss = 4.8430`
+  - Step 2100 (`103.22M` tok, `3434.9s`, `30,050 tok/s`): `val_loss = 4.4334`
+  - Step 2730 (`144.51M` tok, `4796.6s`, `30,127 tok/s`): switched to `seq_len=2048 (mb=8) + YaRN` (zero recompile)
+  - Step 2940 (`172.03M` tok): untied `embed` from `lm_head` (copied weights + AdamW + EMA state)
+  - Step 3150 (`199.56M` tok, `6842.0s`, `29,166 tok/s`): `val_loss = 4.0035`
+  - **Step 4200 (`337.18M` tok, `11,945.86s` = `3.32h`, `28,226 tok/s`)**: **`final_val_loss = 3.7163` (raw)** | **`final_val_loss_canon = 3.7129`** (`last_train_loss = 3.6121`)
+  - **Improvement vs Hero v2 (`3.8183` @ `361.27M` tok)**: **`-0.1020` raw / `-0.1054` canonical** lower official 10.49M-token val loss using **24.1M fewer tokens**!
+  - **Resources**: `compile_warmup_s = 6.32s`, `val_time_s = 410.25s`, `total_wall_s = 12,370.57s` (`3h 26m 11s`), `peak_mem_gib = 9.55 GiB` / 31.04 GiB. Log: `logs/tier3_hero_v3.log`.
