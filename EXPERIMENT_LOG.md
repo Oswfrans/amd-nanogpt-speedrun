@@ -108,3 +108,14 @@
 - **`s4_01_12L_3072mlp`**: 12L / 9-attn / 3072-MLP was `-25.4%` slower (`21,194` vs `28,426 tok/s`) AND `+0.1056` worse `val_loss` at step 600 (`4.9025` vs `4.7969`). Reverted — confirmed `10L/7-attn/2816-MLP` is strictly optimal for `gfx1151`.
 - **`s4_02_yarn50_lr`**: Earlier YaRN (`0.50`) + hotter LR (`0.036/0.015`) spiked to `train_loss=9.49` at step 700 (`ga=4` jump). Reverted to proven stable Hero v3 LRs (`0.032/0.012`) + `--yarn-frac 0.65`.
 - Added `--batch-schedule 32k_65k` (caps batch at `65K` for 2× more optimizer steps late) and atomic `--save-ckpt` checkpointing for the 8-hour Hero Run v4.
+
+### Tier 3 Overnight Hero Run v4 (`068f706`, 8-Hour `800M`-Token Experiment — Reverted; Hero v3 Remains Champion)
+- **`tier3_hero_v4`** (`068f706`, 14,800 steps = **`800,194,560` unique single-epoch FineWeb tokens**, zero wrap across shards `000001..000014` of 16, `32k_65k` + `1024_2048` YaRN@65% + tie→untie@70% + MTP + Prefix + `ve_gate` + `adam_every_2` + EMA + official `10,485,760`-tok raw/canonical dual eval + atomic ckpt `logs/hero_v4_ckpt.pt`):
+  - Step 2960 (`96.99M` tok, `3335.3s`, `29,081 tok/s`): `val_loss = 4.7254`
+  - Step 5920 (`218.23M` tok, `7447.2s`, `29,304 tok/s`): `val_loss = 4.4522`
+  - Step 8880 (`412.22M` tok, `13,880.7s`, `29,697 tok/s`): `val_loss = 4.2170`
+  - Step 11840 (`606.21M` tok, `21,367.5s`, `28,371 tok/s`): `val_loss = 3.9585`
+  - **Step 14800 (`800.19M` tok, `29,192.47s` = `8.11h`, `27,411 tok/s`)**: `final_val_loss = 3.9296` (raw) | `final_val_loss_canon = 3.9242` (`last_train_loss = 3.6339`), `total_wall_s = 29,719.90s` (`8h 15m 20s`), `peak_mem_gib = 9.55 GiB`, zero logged NaNs/crashes.
+- **Root-cause finding (why 14,800 steps @ `65K` underperformed 4,200 steps @ `32k_65k_131k` `3.7129`)**:
+  - Holding per-step cautious weight decay (`muon_wd=0.5`, `adam_wd=0.005`) constant while increasing step count **3.5×** (`4,200 → 14,800`) caused **3.5× cumulative weight over-decay** (upstream `modded-nanogpt` runs only `~1,142` steps), flattening convergence (`train_loss` plateaued at `3.63` vs Hero v3's `3.61` in 3.3h) and widening the train/val gap (`+0.296` vs `+0.104`).
+  - **Actionable takeaway for next run**: Keep **`tier3_hero_v3` (`3.7129` canon / `3.7163` raw @ `337.18M` tok in `3.32h`)** as our reigning champion; to scale past `337M` tokens cleanly, keep step count near `~3,000–4,500` by scaling **batch size** (`65K → 131K → 262K`) AND/OR scale `muon_wd` inversely with `steps` (`wd ∝ 1/steps`), plus start EMA only in the final 10–15% of steps.
