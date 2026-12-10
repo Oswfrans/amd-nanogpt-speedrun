@@ -1195,11 +1195,11 @@ def main():
             if prog < 0.15:
                 cur_ga, batch_lr_mul = 2, 1.0
             elif prog < 0.40:
-                cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35
+                cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35 (Hero v3 proven peak)
             elif prog < 0.75:
-                cur_ga, batch_lr_mul = 8, 1.62450479  # 4**0.35
+                cur_ga, batch_lr_mul = 8, 1.27456063  # capped at Hero v3 peak (avoids pre-cooldown >1.6x NaN cliff)
             else:
-                cur_ga, batch_lr_mul = 16, 2.07052985  # 8**0.35
+                cur_ga, batch_lr_mul = 16, 1.41421356  # 2**0.5 (during cooldown: <=0.707x base LR)
         else:
             cur_ga, batch_lr_mul = args.grad_accum, 1.0
         cur_inv_ga = 1.0 / cur_ga
