@@ -933,11 +933,12 @@ def parse_args():
     p.add_argument("--canon-mask", action=argparse.BooleanOptionalAction, default=True)
     p.add_argument("--ema", action=argparse.BooleanOptionalAction, default=False)
     p.add_argument("--ema-start-frac", type=float, default=0.65)
+    p.add_argument("--ema-frac", type=float, default=None, help="Optional tail fraction for EMA (e.g. 0.20 = final 20%%; overrides --ema-start-frac)")
     p.add_argument("--ema-blend", type=float, default=0.55)
     p.add_argument("--num-layers", type=int, default=10, choices=[10, 12])
     p.add_argument("--mlp-dim", type=int, default=2816)
     p.add_argument("--batch-schedule", type=str, default="none",
-                   choices=["none", "16k_32k_65k", "16k_32k_65k_131k", "32k_65k_131k", "32k_65k"])
+                   choices=["none", "16k_32k_65k", "16k_32k_65k_131k", "32k_65k_131k", "32k_65k", "32k_65k_131k_262k"])
     p.add_argument("--seq-schedule", type=str, default="none", choices=["none", "1024_2048"])
     p.add_argument("--yarn-frac", type=float, default=0.65)
     p.add_argument("--save-ckpt", type=str, default="", help="Optional path to save periodic/final checkpoint")
@@ -1124,7 +1125,12 @@ def main():
 
     # Optional Tail Weight Averaging (FP32 EMA + decontraction)
     ema_state: dict[str, Tensor] | None = None
-    ema_start_step = int(args.steps * args.ema_start_frac)
+    if args.ema_frac is not None:
+        assert 0.0 < args.ema_frac <= 1.0, "--ema-frac must be in (0, 1]"
+        ema_start_frac = 1.0 - args.ema_frac
+    else:
+        ema_start_frac = args.ema_start_frac
+    ema_start_step = int(args.steps * ema_start_frac)
     ema_count = 0
     tokens_seen = 0
     untie_step = int(args.steps * args.untie_frac)
@@ -1185,6 +1191,15 @@ def main():
                 cur_ga, batch_lr_mul = 2, 1.0
             else:
                 cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35
+        elif args.batch_schedule == "32k_65k_131k_262k":
+            if prog < 0.15:
+                cur_ga, batch_lr_mul = 2, 1.0
+            elif prog < 0.40:
+                cur_ga, batch_lr_mul = 4, 1.27456063  # 2**0.35
+            elif prog < 0.75:
+                cur_ga, batch_lr_mul = 8, 1.62450479  # 4**0.35
+            else:
+                cur_ga, batch_lr_mul = 16, 2.07052985  # 8**0.35
         else:
             cur_ga, batch_lr_mul = args.grad_accum, 1.0
         cur_inv_ga = 1.0 / cur_ga
